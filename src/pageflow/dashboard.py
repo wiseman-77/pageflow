@@ -152,7 +152,25 @@ LANGUAGES: list[tuple[LanguageMode, str, str, str]] = [
 ]
 LANG_SHORT: dict[str, str] = {"auto": "Auto", "english": "EN", "hindi": "HI", "hinglish": "HING"}
 
+CHEVRON_DOWN_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"""
+
+
+def _chevron_image(color: str) -> str:
+    """Render the combo box arrow to a PNG (style sheets need a file) and
+    return its path with forward slashes."""
+    import tempfile
+    from pathlib import Path
+
+    folder = Path(tempfile.gettempdir()) / "PageFlow-ui"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"chevron-{color.lstrip('#').lower()}.png"
+    if not path.exists():
+        svg_to_pixmap(CHEVRON_DOWN_SVG, size=32, color=color).save(str(path), "PNG")
+    return path.as_posix()
+
+
 def build_qss() -> str:
+    chevron = _chevron_image(MUTED)
     return f"""
 QMainWindow, QWidget#Root {{ background: {BG}; }}
 QWidget {{ color: {TEXT}; font-family: {UI_FONT}; font-size: 13px; }}
@@ -168,6 +186,14 @@ QLineEdit, QComboBox {{
     padding: 8px 11px; min-height: 18px; selection-background-color: {SUBTLE};
 }}
 QLineEdit:focus, QComboBox:focus {{ border: 1px solid {FOCUS}; }}
+QComboBox {{ padding-right: 32px; }}
+QComboBox::drop-down {{
+    subcontrol-origin: padding; subcontrol-position: center right;
+    width: 30px; border: none; background: transparent;
+}}
+QComboBox::down-arrow {{ image: url("{chevron}"); width: 14px; height: 14px; }}
+QComboBox::down-arrow:on {{ top: 1px; }}
+QComboBox QLineEdit {{ padding: 0; border: none; background: transparent; }}
 QComboBox QAbstractItemView {{
     background: {CARD}; border: 1px solid {LINE}; outline: none;
     selection-background-color: {SUBTLE}; padding: 4px;
