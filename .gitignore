@@ -18,3 +18,4 @@ config.json
 
 # Installer output
 release/
+/*.exe
