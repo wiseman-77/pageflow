@@ -86,8 +86,21 @@ def parse_hotkey(hotkey_str: str) -> set[str]:
     return set(parts) if parts else {"ctrl", "space"}
 
 
+def parse_optional_hotkey(hotkey_str: str) -> set[str]:
+    """Like parse_hotkey, but an empty string means no shortcut (turned off)."""
+    return parse_hotkey(hotkey_str) if hotkey_str.strip() else set()
+
+
 class GlobalHotkeyManager:
-    """Listens for a global hotkey in hold-to-talk or toggle mode."""
+    """Listens for the dictation hotkey and the optional command hotkey,
+    in hold-to-talk or toggle mode.
+
+    A mode hotkey may contain the dictation hotkey (ctrl+win+alt over
+    ctrl+win). Adding the extra key while dictation is held switches that
+    recording to the mode through its start callback.
+    """
+
+    MODES = ("command", "ask")
 
     def __init__(
         self,
@@ -96,30 +109,76 @@ class GlobalHotkeyManager:
         on_start: Callable[[], None],
         on_stop: Callable[[], None],
         on_toggle: Callable[[], None],
+        command_hotkey: str = "",
+        on_command_start: Callable[[], None] | None = None,
+        on_command_toggle: Callable[[], None] | None = None,
+        ask_hotkey: str = "",
+        on_ask_start: Callable[[], None] | None = None,
+        on_ask_toggle: Callable[[], None] | None = None,
     ) -> None:
         self._target_keys = parse_hotkey(hotkey)
         self._trigger_mode: TriggerMode = trigger_mode
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_toggle = on_toggle
+        noop: Callable[[], None] = lambda: None
+        self._mode_callbacks: dict[str, tuple[Callable[[], None], Callable[[], None]]] = {
+            "command": (on_command_start or noop, on_command_toggle or noop),
+            "ask": (on_ask_start or noop, on_ask_toggle or noop),
+        }
+        self._mode_keys: dict[str, set[str]] = {}
+        self._set_mode_keys({"command": command_hotkey, "ask": ask_hotkey})
 
         self._pressed: set[str] = set()
         # Trigger keys whose key-down was swallowed and whose key-up must be too.
         self._swallowed: set[str] = set()
         self._combo_active = False
+        # The mode whose hotkey is held right now, if any.
+        self._active_mode: str | None = None
+        # The mode the current press started (or switched to); None for dictation.
+        self._session_mode: str | None = None
         self._lock = threading.Lock()
         self._listener: keyboard.Listener | None = None
 
+    def _set_mode_keys(self, hotkeys: dict[str, str]) -> None:
+        """A mode shortcut equal to the dictation one, or to an earlier mode's, is ignored."""
+        taken = [self._target_keys]
+        for mode in self.MODES:
+            keys = parse_optional_hotkey(hotkeys.get(mode, ""))
+            if keys in taken:
+                keys = set()
+            self._mode_keys[mode] = keys
+            if keys:
+                taken.append(keys)
+
     @property
     def _trigger_keys(self) -> set[str]:
-        """Non-modifier keys of the hotkey; these are hidden from other apps."""
-        return self._target_keys - MODIFIER_TOKENS
+        """Non-modifier keys of the active hotkeys; these are hidden from other apps."""
+        keys: set[str] = set()
+        if self._combo_active:
+            keys |= self._target_keys
+        if self._active_mode is not None:
+            keys |= self._mode_keys[self._active_mode]
+        return keys - MODIFIER_TOKENS
 
-    def update_config(self, hotkey: str, trigger_mode: TriggerMode) -> None:
+    def update_config(
+        self,
+        hotkey: str,
+        trigger_mode: TriggerMode,
+        command_hotkey: str | None = None,
+        ask_hotkey: str | None = None,
+    ) -> None:
         with self._lock:
             self._target_keys = parse_hotkey(hotkey)
+            current = {m: "+".join(sorted(k)) for m, k in self._mode_keys.items()}
+            if command_hotkey is not None:
+                current["command"] = command_hotkey
+            if ask_hotkey is not None:
+                current["ask"] = ask_hotkey
+            self._set_mode_keys(current)
             self._trigger_mode = trigger_mode
             self._combo_active = False
+            self._active_mode = None
 
     def start(self) -> None:
         if self._listener is not None:
@@ -175,8 +234,7 @@ class GlobalHotkeyManager:
 
     def _press_token(self, token: str) -> bool:
         """Record a key press. Return True if the key should be hidden from apps."""
-        fire_start = False
-        fire_toggle = False
+        fire: Callable[[], None] | None = None
         mask_menu = False
         with self._lock:
             self._pressed.add(token)
@@ -184,29 +242,37 @@ class GlobalHotkeyManager:
             effective = set(self._pressed)
             if "right_alt" in effective:
                 effective.add("alt")
+            hold = self._trigger_mode == "hold"
 
-            if not self._combo_active and self._target_keys.issubset(effective):
-                self._combo_active = True
+            matches = [
+                m for m, keys in self._mode_keys.items() if keys and keys.issubset(effective)
+            ]
+            if matches and self._active_mode is None:
+                # A mode wins over dictation when both match; the longest shortcut wins between modes.
+                mode = max(matches, key=lambda m: len(self._mode_keys[m]))
+                self._active_mode = mode
+                self._session_mode = mode
+                if self._target_keys.issubset(effective):
+                    self._combo_active = True
                 mask_menu = bool(effective & {"alt", "win"})
-                if self._trigger_mode == "hold":
-                    fire_start = True
-                else:
-                    fire_toggle = True
+                on_mode_start, on_mode_toggle = self._mode_callbacks[mode]
+                fire = on_mode_start if hold else on_mode_toggle
+            elif not self._combo_active and self._active_mode is None and self._target_keys.issubset(effective):
+                self._combo_active = True
+                self._session_mode = None
+                mask_menu = bool(effective & {"alt", "win"})
+                fire = self._on_start if hold else self._on_toggle
 
             # Swallow the trigger key while the combo is held, including
             # auto-repeat key-downs after a modifier has been let go.
-            swallow = token in self._trigger_keys and (
-                self._combo_active or token in self._swallowed
-            )
+            swallow = token in self._trigger_keys or token in self._swallowed
             if swallow:
                 self._swallowed.add(token)
 
         if mask_menu:
             _send_menu_mask_key()
-        if fire_start:
-            self._on_start()
-        elif fire_toggle:
-            self._on_toggle()
+        if fire is not None:
+            fire()
         return swallow
 
     def _release_token(self, token: str) -> bool:
@@ -220,9 +286,15 @@ class GlobalHotkeyManager:
             if "right_alt" in effective:
                 effective.add("alt")
 
+            hold = self._trigger_mode == "hold"
+            if self._active_mode is not None and not self._mode_keys[self._active_mode].issubset(effective):
+                self._active_mode = None
+                fire_stop = hold
             if self._combo_active and not self._target_keys.issubset(effective):
                 self._combo_active = False
-                if self._trigger_mode == "hold":
+                # After a command or ask recording, the dictation keys still
+                # held do not stop anything again.
+                if hold and self._session_mode is None:
                     fire_stop = True
 
         if fire_stop:
@@ -243,13 +315,100 @@ def _send_menu_mask_key() -> None:
     threading.Thread(target=_tap, daemon=True).start()
 
 
-def paste_text_to_active_window(text: str, auto_paste: bool = True, restore_clipboard: bool = False) -> None:
-    """Copy text to clipboard and optionally simulate Ctrl+V into the active window."""
+_MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, left and right Win
+
+
+def wait_for_modifiers_released(timeout: float = 0.6) -> None:
+    """Wait until the user lets go of Shift, Ctrl, Alt and Win, so an injected
+    shortcut is not mixed with keys still held from the hotkey."""
+    if not IS_WINDOWS:
+        return
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in _MODIFIER_VKS):
+            return
+        time.sleep(0.02)
+
+
+# Console windows: Ctrl+C there stops the running program instead of copying.
+_TERMINAL_CLASSES = {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "PuTTY", "VirtualConsoleClass"}
+
+
+def foreground_window_class() -> str:
+    if not IS_WINDOWS:
+        return ""
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def copy_selected_text(timeout: float = 0.5) -> tuple[str, str | None]:
+    """Copy the selection in the active window with Ctrl+C.
+
+    Returns (selected_text, previous_clipboard). selected_text is "" when
+    nothing is selected. The caller restores previous_clipboard afterwards.
+    In a terminal nothing is copied, because Ctrl+C would stop its program.
+    """
+    try:
+        previous: str | None = pyperclip.paste()
+    except Exception:
+        previous = None
+    if foreground_window_class() in _TERMINAL_CLASSES:
+        return "", previous
+    wait_for_modifiers_released()
+    try:
+        pyperclip.copy("")
+    except Exception:
+        return "", previous
+
+    controller = keyboard.Controller()
+    for mod in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.shift, keyboard.Key.ctrl):
+        try:
+            controller.release(mod)
+        except Exception:
+            pass
+    time.sleep(0.02)
+    with controller.pressed(keyboard.Key.ctrl):
+        controller.press("c")
+        controller.release("c")
+
+    deadline = time.monotonic() + timeout
+    selected = ""
+    while time.monotonic() < deadline:
+        time.sleep(0.03)
+        try:
+            selected = pyperclip.paste()
+        except Exception:
+            selected = ""
+        if selected:
+            break
+    return selected, previous
+
+
+def paste_text_to_active_window(
+    text: str,
+    auto_paste: bool = True,
+    restore_clipboard: bool = False,
+    previous_clipboard: str | None = None,
+) -> None:
+    """Copy text to clipboard and optionally simulate Ctrl+V into the active window.
+
+    previous_clipboard, when given, is put back on the clipboard after pasting
+    (command mode passes what was there before it copied the selection).
+    """
     if not text:
         return
 
-    previous_clipboard = None
-    if restore_clipboard and auto_paste:
+    if previous_clipboard is not None:
+        restore_clipboard = True
+    elif restore_clipboard and auto_paste:
         try:
             previous_clipboard = pyperclip.paste()
         except Exception:
@@ -275,7 +434,7 @@ def paste_text_to_active_window(text: str, auto_paste: bool = True, restore_clip
         controller.release("v")
 
     if restore_clipboard and previous_clipboard is not None:
-        time.sleep(0.18)
+        time.sleep(0.25)
         try:
             pyperclip.copy(previous_clipboard)
         except Exception:

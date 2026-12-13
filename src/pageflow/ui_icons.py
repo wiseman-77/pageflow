@@ -44,6 +44,15 @@ HISTORY_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fil
 
 STYLE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4.5 14 4.5 14 7"/><line x1="9" y1="4.5" x2="9" y2="19.5"/><line x1="6.5" y1="19.5" x2="11.5" y2="19.5"/><polyline points="14 12 14 10.5 20.5 10.5 20.5 12"/><line x1="17.25" y1="10.5" x2="17.25" y2="19.5"/><line x1="15.5" y1="19.5" x2="19" y2="19.5"/></svg>"""
 
+# Pen over a line: command mode (edit text by voice).
+COMMAND_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.5h8.5"/><path d="M16.2 3.8a2.1 2.1 0 0 1 3 3L7.5 18.5l-4 1 1-4Z"/></svg>"""
+
+# Speech bubble with a question mark: ask a question.
+ASK_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5a8 8 0 0 1-11.6 7.2L3.5 20.5l1.8-5.1A8 8 0 1 1 20.5 11.5Z"/><path d="M10.3 9.4a2 2 0 0 1 3.8.8c0 1.4-2.1 1.8-2.1 3"/><line x1="12" y1="15.6" x2="12.01" y2="15.6"/></svg>"""
+
+# File with a waveform: transcribe a recording.
+FILE_AUDIO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><line x1="9" y1="12.5" x2="9" y2="15.5"/><line x1="12" y1="10.5" x2="12" y2="17.5"/><line x1="15" y1="12" x2="15" y2="16"/></svg>"""
+
 TRASH_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6.5 20 6.5"/><path d="M9 6.5V4.5h6v2"/><path d="M6 6.5l1 13h10l1-13"/></svg>"""
 
 SEARCH_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><line x1="16" y1="16" x2="20.5" y2="20.5"/></svg>"""

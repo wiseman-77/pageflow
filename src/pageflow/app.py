@@ -14,13 +14,23 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .audio import AudioRecorder
 from .config import AppConfig, HistoryEntry, HistoryStore, LanguageMode
+from . import actions
+from .ask_popup import AnswerPopup
 from .dashboard import DashboardWindow
 from .floating_pill import FloatingPill
-from .hotkey import GlobalHotkeyManager, paste_text_to_active_window
+from .hotkey import GlobalHotkeyManager, copy_selected_text, paste_text_to_active_window
 from . import __version__, offline, updater
 from .live import LiveTranscriber
 from .sounds import play_pop
-from .transcriber import TranscriptionError, TranscriptionResult, finalize_live_text, prewarm, transcribe_audio
+from .transcriber import (
+    TranscriptionError,
+    TranscriptionResult,
+    finalize_live_text,
+    prewarm,
+    AssistantReply,
+    run_voice_assistant,
+    transcribe_audio,
+)
 from .ui_icons import app_icon
 
 LANGUAGE_ORDER: list[LanguageMode] = list(get_args(LanguageMode))
@@ -109,6 +119,40 @@ class TranscribeWorker(QThread):
             raise
 
 
+class CommandWorker(QThread):
+    """The command shortcut: copy the selection, then let the model edit it,
+    write text, answer a question or run a PC action."""
+
+    succeeded = Signal(object, float, bool, object)  # AssistantReply, duration, had selection, previous clipboard
+    failed = Signal(str, object)  # message, previous clipboard
+
+    def __init__(self, wav_bytes: bytes, duration_sec: float, config: AppConfig, ask_only: bool = False) -> None:
+        super().__init__()
+        self.wav_bytes = wav_bytes
+        self.duration_sec = duration_sec
+        self.config = config
+        # The separate ask shortcut answers and acts, but never edits text.
+        self.ask_only = ask_only
+
+    def run(self) -> None:
+        previous: str | None = None
+        try:
+            selected, previous = copy_selected_text()
+            reply = run_voice_assistant(self.wav_bytes, selected, self.config)
+            if self.ask_only and reply.kind == "text":
+                reply.kind = "answer"
+            if reply.kind == "action" and reply.actions:
+                result = actions.run_actions(reply.actions, actions.parse_contacts(self.config.whatsapp_contacts))
+                reply.text = result.message
+                if result.popup:
+                    reply.question, reply.answer_popup = result.popup_title, result.popup
+            self.succeeded.emit(reply, self.duration_sec, bool(selected.strip()), previous)
+        except (TranscriptionError, actions.ActionError) as exc:
+            self.failed.emit(str(exc), previous)
+        except Exception as exc:
+            self.failed.emit(f"Unexpected error: {exc}", previous)
+
+
 class UpdateWorker(QThread):
     """Checks GitHub for a newer release and downloads its setup off the UI thread."""
 
@@ -135,6 +179,10 @@ class PageFlowController(QObject):
     _sig_start = Signal()
     _sig_stop = Signal()
     _sig_toggle = Signal()
+    _sig_command_start = Signal()
+    _sig_command_toggle = Signal()
+    _sig_ask_start = Signal()
+    _sig_ask_toggle = Signal()
     _sig_level = Signal(float)
 
     def __init__(self, app: QApplication, show_dashboard: bool = True) -> None:
@@ -144,8 +192,11 @@ class PageFlowController(QObject):
         self.history = HistoryStore()
         # Hold a reference to every running worker so a new transcription never
         # drops a QThread that is still running (which would crash the app).
-        self._workers: set[TranscribeWorker] = set()
+        self._workers: set[QThread] = set()
         self._live: LiveTranscriber | None = None
+        # "dictation", "command" or "ask" for the recording in progress.
+        self._mode = "dictation"
+        self._recording_started = 0.0
 
         self.pill = FloatingPill()
         self.dashboard = DashboardWindow(self.config, self.history)
@@ -156,11 +207,24 @@ class PageFlowController(QObject):
             on_start=self._sig_start.emit,
             on_stop=self._sig_stop.emit,
             on_toggle=self._sig_toggle.emit,
+            command_hotkey=self.config.command_hotkey,
+            on_command_start=self._sig_command_start.emit,
+            on_command_toggle=self._sig_command_toggle.emit,
+            ask_hotkey=self.config.ask_hotkey,
+            on_ask_start=self._sig_ask_start.emit,
+            on_ask_toggle=self._sig_ask_toggle.emit,
         )
+        self.answer_popup = AnswerPopup()
+        self.answer_popup.insert_requested.connect(self._insert_answer)
+        self.answer_popup.copy_requested.connect(self._copy_answer)
 
         self._sig_start.connect(self.start_recording)
         self._sig_stop.connect(self.stop_and_transcribe)
         self._sig_toggle.connect(self.toggle_recording)
+        self._sig_command_start.connect(self.start_command)
+        self._sig_command_toggle.connect(self.toggle_command)
+        self._sig_ask_start.connect(lambda: self.start_mode("ask"))
+        self._sig_ask_toggle.connect(lambda: self.toggle_mode("ask"))
         self._sig_level.connect(self.pill.set_audio_level)
 
         self.pill.mic_clicked.connect(self.toggle_recording)
@@ -185,6 +249,8 @@ class PageFlowController(QObject):
             self.open_dashboard()
         if self.config.offline_mode == "always":
             offline.preload(self.config)
+        if self.config.command_hotkey or self.config.ask_hotkey:
+            actions.preload_apps()
 
         self._update_worker: UpdateWorker | None = None
         self._pending_update: tuple[str, str] | None = None
@@ -315,7 +381,9 @@ class PageFlowController(QObject):
 
     def _on_config_updated(self, new_config: AppConfig) -> None:
         self.config = new_config
-        self.hotkeys.update_config(self.config.hotkey, self.config.trigger_mode)
+        self.hotkeys.update_config(
+            self.config.hotkey, self.config.trigger_mode, self.config.command_hotkey, self.config.ask_hotkey
+        )
         if self.config.offline_mode == "always":
             offline.preload(self.config)
         self._apply_ui_meta()
@@ -339,16 +407,64 @@ class PageFlowController(QObject):
         else:
             self.start_recording()
 
-    def start_recording(self) -> None:
+    # ----- command and ask modes ----------------------------------------
+
+    MODE_HINTS = {
+        "command": "Listening: edit, write, ask or tell your PC what to do",
+        "ask": "Listening: ask or tell your PC what to do",
+    }
+
+    def start_command(self) -> None:
+        self.start_mode("command")
+
+    def toggle_command(self) -> None:
+        self.toggle_mode("command")
+
+    def start_mode(self, mode: str) -> None:
+        """Hold-mode command shortcut. During a dictation it
+        switches that recording to the mode instead of starting a new one."""
+        if self.recorder.is_recording:
+            self._switch_mode(mode)
+        else:
+            self.start_recording(mode=mode)
+
+    def toggle_mode(self, mode: str) -> None:
+        if not self.recorder.is_recording:
+            self.start_recording(mode=mode)
+        elif self._mode == "dictation" and time.monotonic() - self._recording_started < 0.6:
+            # The dictation keys were pressed first on the way to the mode keys.
+            self._switch_mode(mode)
+        else:
+            self.stop_and_transcribe()
+
+    def _switch_mode(self, mode: str) -> None:
+        if self._mode == mode:
+            return
+        self._mode = mode
+        live, self._live = self._live, None
+        if live is not None:
+            live.cancel()
+        self.pill.show_info(self.MODE_HINTS[mode])
+
+    def start_recording(self, mode: str = "dictation") -> None:
         if self.recorder.is_recording:
             return
         offline_only = uses_offline_now(self.config)
+        if mode != "dictation" and (offline_only or not self.config.active_api_key()):
+            self.pill.set_state("error", "Commands need an API key and internet")
+            return
         if not self.config.active_api_key() and not offline_only:
             self.pill.set_state("error", "Add API key in Settings")
             self.open_dashboard()
             return
+        self._mode = mode
         live = None
-        if self.config.provider == "gemini" and self.config.live_streaming and not offline_only:
+        if (
+            mode == "dictation"
+            and self.config.provider == "gemini"
+            and self.config.live_streaming
+            and not offline_only
+        ):
             live = LiveTranscriber(self.config)
         try:
             self.recorder.start(
@@ -358,7 +474,10 @@ class PageFlowController(QObject):
         except Exception as exc:
             self.pill.set_state("error", f"Mic error: {str(exc)[:22]}")
             return
+        self._recording_started = time.monotonic()
         self.pill.set_state("recording")
+        if mode in self.MODE_HINTS:
+            self.pill.show_info(self.MODE_HINTS[mode])
         if self.config.sound_effects:
             play_pop()
         if live is not None:
@@ -381,6 +500,15 @@ class PageFlowController(QObject):
             return
 
         self.pill.set_state("processing")
+        if self._mode in ("command", "ask"):
+            ask_only, self._mode = self._mode == "ask", "dictation"
+            command = CommandWorker(wav_bytes, duration, self.config, ask_only=ask_only)
+            command.succeeded.connect(self._on_command_success)
+            command.failed.connect(self._on_command_error)
+            command.finished.connect(lambda w=command: self._release_worker(w))
+            self._workers.add(command)
+            command.start()
+            return
         worker = TranscribeWorker(wav_bytes, duration, self.config, live)
         worker.succeeded.connect(self._on_transcription_success)
         worker.notice.connect(self._show_notice)
@@ -392,7 +520,7 @@ class PageFlowController(QObject):
     def _show_notice(self, message: str) -> None:
         self.tray.showMessage("PageFlow", message, app_icon(), 4000)
 
-    def _release_worker(self, worker: TranscribeWorker) -> None:
+    def _release_worker(self, worker: QThread) -> None:
         self._workers.discard(worker)
         worker.deleteLater()
 
@@ -418,6 +546,85 @@ class PageFlowController(QObject):
         )
         self.dashboard.refresh_history()
         self.pill.set_state("done", "Pasted" if self.config.auto_paste else "Copied")
+
+    def _on_command_success(self, reply: object, duration: float, had_selection: bool, previous: object) -> None:
+        assert isinstance(reply, AssistantReply)
+        prev = previous if isinstance(previous, str) else None
+        if reply.kind == "action":
+            self._restore_clipboard(prev)
+            self.pill.set_state("done", reply.text)
+            if reply.answer_popup:
+                self.answer_popup.show_answer(reply.question, reply.answer_popup, self.pill.geometry())
+            else:
+                self.pill.show_info(reply.text, duration_ms=2200)
+            return
+        if reply.kind == "answer":
+            self._restore_clipboard(prev)
+            if not reply.text.strip():
+                self.pill.set_state("error", "Nothing heard")
+                return
+            self.pill.set_state("done", "Answered")
+            self.answer_popup.show_answer(reply.question, reply.text, self.pill.geometry())
+            return
+
+        cleaned = reply.text.strip()
+        if not cleaned:
+            self._restore_clipboard(prev)
+            self.pill.set_state("error", "No instruction heard")
+            return
+        paste_text_to_active_window(
+            cleaned,
+            auto_paste=self.config.auto_paste,
+            previous_clipboard=prev if self.config.auto_paste else None,
+        )
+        self.history.add(
+            HistoryEntry(
+                text=cleaned,
+                language_mode=self.config.language_mode,
+                provider=self.config.provider,
+                model=reply.model or self.config.active_model(),
+                duration_sec=duration,
+            )
+        )
+        self.dashboard.refresh_history()
+        if not self.config.auto_paste:
+            label = "Copied"
+        else:
+            label = "Replaced" if had_selection else "Inserted"
+        self.pill.set_state("done", label)
+
+    def _insert_answer(self, text: str) -> None:
+        # The popup never takes focus, so this pastes into the user's window.
+        QTimer.singleShot(
+            80,
+            lambda: paste_text_to_active_window(
+                text, auto_paste=True, restore_clipboard=self.config.restore_clipboard
+            ),
+        )
+
+    def _copy_answer(self, text: str) -> None:
+        try:
+            import pyperclip
+
+            pyperclip.copy(text)
+        except Exception:
+            return
+        self.pill.set_state("done", "Copied")
+
+    def _on_command_error(self, message: str, previous: object) -> None:
+        self._restore_clipboard(previous if isinstance(previous, str) else None)
+        self.pill.set_state("error", message)
+
+    @staticmethod
+    def _restore_clipboard(previous: str | None) -> None:
+        if previous is None:
+            return
+        try:
+            import pyperclip
+
+            pyperclip.copy(previous)
+        except Exception:
+            pass
 
     def _on_transcription_error(self, message: str) -> None:
         self.pill.set_state("error", message)

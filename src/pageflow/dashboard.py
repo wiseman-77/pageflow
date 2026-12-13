@@ -12,6 +12,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pyperclip
 from PySide6.QtCore import (
@@ -37,7 +38,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QFileDialog,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -48,7 +51,11 @@ from PySide6.QtWidgets import (
 
 from .audio import list_input_devices
 from . import __version__, autostart, offline, updater
+from .learning import learned_terms, merge_vocabulary
+from . import filetranscribe
 from .config import (
+    ASK_HOTKEY_PRESETS,
+    COMMAND_HOTKEY_PRESETS,
     GEMINI_MODELS,
     HOTKEY_PRESETS,
     OPENROUTER_MODELS,
@@ -60,10 +67,13 @@ from .config import (
 )
 from .transcriber import fetch_available_models, test_api_connection
 from .ui_icons import (
+    ASK_SVG,
     BRAND_BLUE,
     CHECK_SVG,
+    COMMAND_SVG,
     COPY_SVG,
     EYE_SVG,
+    FILE_AUDIO_SVG,
     GEAR_SVG,
     HISTORY_SVG,
     HOME_SVG,
@@ -186,6 +196,10 @@ QLineEdit, QComboBox {{
     padding: 8px 11px; min-height: 18px; selection-background-color: {SUBTLE};
 }}
 QLineEdit:focus, QComboBox:focus {{ border: 1px solid {FOCUS}; }}
+QPlainTextEdit {{
+    background: {INPUT}; border: 1px solid {FOCUS}; border-radius: 9px;
+    padding: 6px 8px; font-size: 14px; selection-background-color: {SUBTLE};
+}}
 QComboBox {{ padding-right: 32px; }}
 QComboBox::drop-down {{
     subcontrol-origin: padding; subcontrol-position: center right;
@@ -710,7 +724,15 @@ class Sidebar(QWidget):
 
         self.buttons: list[NavButton] = []
         for i, (text, svg) in enumerate(
-            [("Home", HOME_SVG), ("History", HISTORY_SVG), ("Language && style", STYLE_SVG), ("Settings", GEAR_SVG)]
+            [
+                ("Home", HOME_SVG),
+                ("Language && style", STYLE_SVG),
+                ("Commands", COMMAND_SVG),
+                ("Ask && Control", ASK_SVG),
+                ("Transcribe", FILE_AUDIO_SVG),
+                ("History", HISTORY_SVG),
+                ("Settings", GEAR_SVG),
+            ]
         ):
             btn = NavButton(text, svg, self)
             btn.clicked.connect(lambda _=False, idx=i: self.select(idx))
@@ -769,10 +791,11 @@ class Sidebar(QWidget):
 
 
 class DictationRow(QWidget):
-    """One dictation: time, text, and copy/delete actions shown on hover."""
+    """One dictation: time, text, and edit/copy/delete actions shown on hover."""
 
     copy_requested = Signal(object)
     delete_requested = Signal(object)
+    edit_saved = Signal(object, str)
 
     def __init__(self, entry: HistoryEntry, show_date: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -803,6 +826,9 @@ class DictationRow(QWidget):
         text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         text.setStyleSheet(f"color: {TEXT}; font-size: 14px; line-height: 140%;")
         body.addWidget(text)
+        self.text_lbl = text
+        self._body = body
+        self._editor: QWidget | None = None
         words = len(entry.text.split())
         meta = _label(f"{LANG_SHORT.get(entry.language_mode, entry.language_mode)}  ·  {words} words  ·  {entry.duration_sec:.1f}s", "Faint")
         meta.setStyleSheet(f"color: {FAINT}; font-size: 11px;")
@@ -813,6 +839,9 @@ class DictationRow(QWidget):
         act = QHBoxLayout(self.actions)
         act.setContentsMargins(0, 0, 0, 0)
         act.setSpacing(2)
+        self.edit_btn = self._icon_button(COMMAND_SVG, "Fix mistakes (new names are learned)")
+        self.edit_btn.clicked.connect(self._start_edit)
+        act.addWidget(self.edit_btn)
         self.copy_btn = self._icon_button(COPY_SVG, "Copy")
         self.copy_btn.clicked.connect(self._on_copy)
         self.delete_btn = self._icon_button(TRASH_SVG, "Delete")
@@ -836,6 +865,49 @@ class DictationRow(QWidget):
         btn.setToolTip(tip)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         return btn
+
+    def _start_edit(self) -> None:
+        if self._editor is not None:
+            return
+        editor = QWidget()
+        v = QVBoxLayout(editor)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        box = QPlainTextEdit(self.entry.text)
+        box.setFixedHeight(min(200, max(72, box.fontMetrics().lineSpacing() * (len(self.entry.text) // 70 + 3))))
+        v.addWidget(box)
+        hint = _label("Names you fix here are learned.", "Faint")
+        v.addWidget(hint)
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel = QPushButton("Cancel")
+        _cls(cancel, "Ghost")
+        save = QPushButton("Save")
+        _cls(save, "Primary")
+        for b in (cancel, save):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.addWidget(b)
+        v.addLayout(row)
+        cancel.clicked.connect(self._end_edit)
+        save.clicked.connect(lambda: self._save_edit(box.toPlainText()))
+        editor.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.text_lbl.hide()
+        self._body.insertWidget(1, editor)
+        self._editor = editor
+        box.setFocus()
+        box.moveCursor(box.textCursor().MoveOperation.End)
+
+    def _save_edit(self, text: str) -> None:
+        text = text.strip()
+        self._end_edit()
+        if text and text != self.entry.text:
+            self.edit_saved.emit(self.entry, text)
+
+    def _end_edit(self) -> None:
+        if self._editor is not None:
+            self._editor.deleteLater()
+            self._editor = None
+        self.text_lbl.show()
 
     def _on_copy(self) -> None:
         self.copy_requested.emit(self.entry)
@@ -876,6 +948,7 @@ class DictationList(QFrame):
 
     copy_requested = Signal(object)
     delete_requested = Signal(object)
+    edit_saved = Signal(object, str)
 
     def __init__(self, empty_text: str, show_date: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -908,12 +981,72 @@ class DictationList(QFrame):
             row = DictationRow(entry, show_date=self._show_date)
             row.copy_requested.connect(self.copy_requested.emit)
             row.delete_requested.connect(self.delete_requested.emit)
+            row.edit_saved.connect(self.edit_saved.emit)
             self._lay.addWidget(row)
             if animate and i < 12:
                 fade_in(row, duration=320, delay=40 * i)
 
 
 # ----- background workers -------------------------------------------------------
+
+
+class FileTranscribeWorker(QThread):
+    progress = Signal(str)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, path: str, config: AppConfig) -> None:
+        super().__init__()
+        self.path = path
+        self.config = config
+
+    def run(self) -> None:
+        try:
+            result = filetranscribe.transcribe_file(self.path, self.config, self.progress.emit)
+            self.done.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class DropZone(QFrame):
+    """Card that accepts a dropped audio or video file."""
+
+    file_dropped = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._restyle(False)
+
+    def _restyle(self, active: bool) -> None:
+        border = FOCUS if active else LINE
+        bg = GLASS_HOVER if active else GLASS
+        self.setStyleSheet(f"DropZone {{ background: {bg}; border: 1.5px dashed {border}; border-radius: 14px; }}")
+
+    @staticmethod
+    def _file_from(event: object) -> str | None:
+        mime = event.mimeData()  # type: ignore[attr-defined]
+        if not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if url.isLocalFile() and filetranscribe.is_supported(url.toLocalFile()):
+                return url.toLocalFile()
+        return None
+
+    def dragEnterEvent(self, event: object) -> None:
+        if self._file_from(event):
+            event.acceptProposedAction()  # type: ignore[attr-defined]
+            self._restyle(True)
+
+    def dragLeaveEvent(self, event: object) -> None:
+        self._restyle(False)
+
+    def dropEvent(self, event: object) -> None:
+        self._restyle(False)
+        path = self._file_from(event)
+        if path:
+            event.acceptProposedAction()  # type: ignore[attr-defined]
+            self.file_dropped.emit(path)
 
 
 class ConnectionTestWorker(QThread):
@@ -1078,6 +1211,9 @@ class DashboardWindow(QMainWindow):
         self._active_provider: ProviderType = config.provider
         self._test_worker: ConnectionTestWorker | None = None
         self._fetch_worker: ModelFetchWorker | None = None
+        self._file_worker: FileTranscribeWorker | None = None
+        self._file_result: filetranscribe.FileTranscript | None = None
+        self._file_name = ""
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(450)
@@ -1122,8 +1258,11 @@ class DashboardWindow(QMainWindow):
         outer.addLayout(outer_wrap, 1)
 
         self.stack.addWidget(self._scroll_page(self._build_home()))
-        self.stack.addWidget(self._scroll_page(self._build_history()))
         self.stack.addWidget(self._scroll_page(self._build_style()))
+        self.stack.addWidget(self._scroll_page(self._build_commands()))
+        self.stack.addWidget(self._scroll_page(self._build_ask()))
+        self.stack.addWidget(self._scroll_page(self._build_transcribe()))
+        self.stack.addWidget(self._scroll_page(self._build_history()))
         self.stack.addWidget(self._scroll_page(self._build_settings()))
 
         self.toast = Toast(self.panel)
@@ -1144,6 +1283,8 @@ class DashboardWindow(QMainWindow):
         scroll.setWidget(holder)
         return scroll
 
+    HISTORY_PAGE = 5  # sidebar and stack index of the History page
+
     def _show_page(self, index: int) -> None:
         if self.stack.currentIndex() == index:
             return
@@ -1151,7 +1292,7 @@ class DashboardWindow(QMainWindow):
         fade_in(self.stack.currentWidget(), duration=240)
         if index == 0:
             self._replay_home_animations()
-        elif index == 1:
+        elif index == self.HISTORY_PAGE:
             self.search_input.setFocus()
 
     # ----- home ------------------------------------------------------------
@@ -1251,12 +1392,13 @@ class DashboardWindow(QMainWindow):
         see_all = QPushButton("View history")
         _cls(see_all, "Ghost")
         see_all.setCursor(Qt.CursorShape.PointingHandCursor)
-        see_all.clicked.connect(lambda: self.sidebar.select(1))
+        see_all.clicked.connect(lambda: self.sidebar.select(self.HISTORY_PAGE))
         head.addWidget(see_all)
         today_box.addLayout(head)
         self.today_list = DictationList("Nothing yet today. Hold your shortcut anywhere and start talking.")
         self.today_list.copy_requested.connect(self._copy_entry)
         self.today_list.delete_requested.connect(self._delete_entry)
+        self.today_list.edit_saved.connect(self._edit_entry)
         today_box.addWidget(self.today_list)
         grid.addLayout(today_box, 1, 0)
 
@@ -1368,6 +1510,7 @@ class DashboardWindow(QMainWindow):
             lst = DictationList("")
             lst.copy_requested.connect(self._copy_entry)
             lst.delete_requested.connect(self._delete_entry)
+            lst.edit_saved.connect(self._edit_entry)
             lst.set_entries(items, animate=animate)
             b.addWidget(lst)
             self.history_groups.addWidget(box)
@@ -1380,7 +1523,7 @@ class DashboardWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(18)
         lay.addWidget(_label("Language & style", "PageTitle"))
-        lay.addWidget(_label("Choose how your words are written. Switch anytime from the pill's right-click menu.", "Muted"))
+        lay.addWidget(_label("How your words are written.", "Muted"))
         lay.addSpacing(6)
 
         grid = QGridLayout()
@@ -1398,18 +1541,376 @@ class DashboardWindow(QMainWindow):
         cleanup = self._settings_card()
         self.chk_fillers = ToggleSwitch()
         self.chk_punct = ToggleSwitch()
-        self._add_setting_row(cleanup, "Remove filler words", "Drops um, uh, matlab, toh, basically and false starts.", self.chk_fillers)
-        self._add_setting_row(cleanup, "Smart punctuation", "Adds capital letters, commas and full stops.", self.chk_punct)
+        self._add_setting_row(cleanup, "Remove filler words", "Drops um, uh, matlab, toh.", self.chk_fillers)
+        self._add_setting_row(cleanup, "Smart punctuation", "", self.chk_punct)
         self.vocab_input = QLineEdit()
-        self.vocab_input.setPlaceholderText("PageFlow, Antigravity, Rahul")
+        self.vocab_input.setPlaceholderText("Product names, people, jargon")
         self.vocab_input.setMinimumWidth(300)
-        self._add_setting_row(cleanup, "Custom words", "Names and terms to always spell your way.", self.vocab_input)
+        self._add_setting_row(
+            cleanup,
+            "Custom words",
+            "",
+            self.vocab_input,
+        )
         lay.addWidget(cleanup)
         for chk in (self.chk_fillers, self.chk_punct):
             chk.toggled.connect(self._schedule_save)
         self.vocab_input.textChanged.connect(self._schedule_save)
         lay.addStretch()
         return page
+
+    # ----- commands --------------------------------------------------------
+
+    COMMAND_EXAMPLES = [
+        ("Change the tone", ["Make it formal", "Make it friendlier"]),
+        ("Shorten or expand", ["Shorten this to one line", "Add more detail"]),
+        ("Fix mistakes", ["Fix the grammar and spelling", "Make it clearer"]),
+        ("Translate", ["Translate to Hindi", "Write this in Hinglish"]),
+        ("Format", ["Turn this into bullet points", "Make it an email"]),
+        ("Write from scratch", ["Write a leave application for tomorrow", "Reply saying I'll join at 5"]),
+    ]
+
+    PC_ACTIONS = [
+        "Search YouTube for lofi music",
+        "Find my resume",
+        "Send a WhatsApp message",
+        "Open Notepad and write a poem",
+        "Open WhatsApp",
+        "Go to gmail.com",
+        "Pause the music",
+        "Volume up",
+        "Lock my PC",
+    ]
+
+    ASK_EXAMPLES = [
+        ("Quick answers", ["What is the capital of Australia?", "How many grams in a pound?"]),
+        ("Maths", ["What is 18% of 2,450?", "Split 3,600 between 4 people"]),
+        ("About selected text", ["What does this mean?", "Is this email polite enough?"]),
+    ]
+
+    def _page(self, title: str, subtitle: str) -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(18)
+        lay.addWidget(_label(title, "PageTitle"))
+        lay.addWidget(_label(subtitle, "Muted", wrap=True))
+        lay.addSpacing(6)
+        return page, lay
+
+    @staticmethod
+    def _phrase(text: str) -> QLabel:
+        q = _label(f"\u201c{text}\u201d", wrap=True)
+        q.setStyleSheet(f"font-family: {SERIF}; font-size: 15px; color: {TEXT};")
+        return q
+
+    def _example_grid(self, examples: list[tuple[str, list[str]]]) -> QGridLayout:
+        grid = QGridLayout()
+        grid.setSpacing(14)
+        for i, (title, phrases) in enumerate(examples):
+            card = QFrame()
+            _cls(card, "Card")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(16, 14, 16, 14)
+            v.setSpacing(6)
+            t = _label(title)
+            t.setStyleSheet("font-size: 14px; font-weight: 600;")
+            v.addWidget(t)
+            for phrase in phrases:
+                v.addWidget(self._phrase(phrase))
+            v.addStretch()
+            grid.addWidget(card, i // 3, i % 3)
+        return grid
+
+    def _build_commands(self) -> QWidget:
+        page, lay = self._page("Commands", "Select text, hold the shortcut and say what to change.")
+
+        steps = QHBoxLayout()
+        steps.setSpacing(14)
+        self.cmd_step_keys = _label("")
+        for number, title in (("1", _label("Select text")), ("2", self.cmd_step_keys), ("3", _label("Say what to change"))):
+            card = QFrame()
+            _cls(card, "Card")
+            v = QHBoxLayout(card)
+            v.setContentsMargins(18, 16, 18, 16)
+            v.setSpacing(12)
+            badge = QLabel(number)
+            badge.setFixedSize(26, 26)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setStyleSheet(
+                f"background: {ACCENT}; color: {ACCENT_TEXT}; border-radius: 13px; font-size: 13px; font-weight: 600;"
+            )
+            v.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+            title.setStyleSheet("font-size: 15px; font-weight: 600;")
+            title.setWordWrap(True)
+            v.addWidget(title, 1)
+            steps.addWidget(card, 1)
+        lay.addLayout(steps)
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("SHORTCUT", "Eyebrow"))
+        sc = self._settings_card()
+        self.command_combo = QComboBox()
+        self.command_combo.setMinimumWidth(200)
+        for preset in COMMAND_HOTKEY_PRESETS:
+            label = " + ".join(_hotkey_parts(preset)) if preset else "Off"
+            self.command_combo.addItem(label, preset)
+        self.command_combo.currentIndexChanged.connect(self._schedule_save)
+        self._add_setting_row(sc, "Command shortcut", "", self.command_combo)
+        lay.addWidget(sc)
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("TRY SAYING", "Eyebrow"))
+        lay.addLayout(self._example_grid(self.COMMAND_EXAMPLES))
+        lay.addStretch()
+        return page
+
+    def _build_ask(self) -> QWidget:
+        page, lay = self._page("Ask & Control", "Ask a question or tell your PC what to do.")
+
+        lay.addWidget(_label("SHORTCUT", "Eyebrow"))
+        sc = self._settings_card()
+        self.ask_combo = QComboBox()
+        self.ask_combo.setMinimumWidth(260)
+        for preset in ASK_HOTKEY_PRESETS:
+            self.ask_combo.addItem(" + ".join(_hotkey_parts(preset)) if preset else "Same as commands", preset)
+        self.ask_combo.currentIndexChanged.connect(self._schedule_save)
+        self._add_setting_row(sc, "Ask shortcut", "", self.ask_combo)
+        lay.addWidget(sc)
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("TRY ASKING", "Eyebrow"))
+        lay.addLayout(self._example_grid(self.ASK_EXAMPLES))
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("CONTROL YOUR PC", "Eyebrow"))
+        pc = QFrame()
+        _cls(pc, "Card")
+        pg = QGridLayout(pc)
+        pg.setContentsMargins(20, 16, 20, 16)
+        pg.setHorizontalSpacing(24)
+        pg.setVerticalSpacing(12)
+        for col in range(3):
+            pg.setColumnStretch(col, 1)
+        for i, phrase in enumerate(self.PC_ACTIONS):
+            pg.addWidget(self._phrase(phrase), i // 3, i % 3)
+        lay.addWidget(pc)
+        lay.addWidget(_label("It never deletes files or sends messages for you.", "Faint"))
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("WHATSAPP CONTACTS", "Eyebrow"))
+        wc = QFrame()
+        _cls(wc, "Card")
+        wv = QVBoxLayout(wc)
+        wv.setContentsMargins(20, 16, 20, 16)
+        self.contacts_input = QPlainTextEdit()
+        self.contacts_input.setPlaceholderText("Name: +91 98765 43210\nName: +91 91234 56789")
+        self.contacts_input.setFixedHeight(96)
+        self.contacts_input.setStyleSheet(
+            f"QPlainTextEdit {{ background: {INPUT}; border: 1px solid {LINE}; border-radius: 9px; padding: 6px 8px; }}"
+            f"QPlainTextEdit:focus {{ border: 1px solid {FOCUS}; }}"
+        )
+        self.contacts_input.textChanged.connect(self._schedule_save)
+        wv.addWidget(self.contacts_input)
+        lay.addWidget(wc)
+        lay.addStretch()
+        return page
+
+    def _update_command_page(self) -> None:
+        keys = " + ".join(_hotkey_parts(self.config.command_hotkey)) if self.config.command_hotkey else ""
+        if keys:
+            verb = "Hold" if self.config.trigger_mode == "hold" else "Press"
+            self.cmd_step_keys.setText(f"{verb} {keys}")
+        else:
+            self.cmd_step_keys.setText("Turn on the shortcut below")
+        same = f"Same as commands ({keys})" if keys else "Same as commands"
+        self.ask_combo.setItemText(self.ask_combo.findData(""), same)
+
+    # ----- transcribe a file --------------------------------------------
+
+    def _build_transcribe(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(18)
+        lay.addWidget(_label("Transcribe a file", "PageTitle"))
+        lay.addWidget(
+            _label("Get the text and a summary of any recording.", "Muted", wrap=True)
+        )
+        lay.addSpacing(6)
+
+        drop = DropZone()
+        drop.file_dropped.connect(self._start_file_transcription)
+        dv = QVBoxLayout(drop)
+        dv.setContentsMargins(24, 34, 24, 34)
+        dv.setSpacing(10)
+        icon = QLabel()
+        icon.setPixmap(svg_to_pixmap(FILE_AUDIO_SVG, size=64, color=MUTED).scaled(
+            32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dv.addWidget(icon)
+        head = _label("Drop an audio or video file here")
+        head.setStyleSheet("font-size: 15px; font-weight: 600;")
+        head.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dv.addWidget(head)
+        kinds = _label("MP3, WAV, M4A, OGG, FLAC, MP4, MOV, MKV, WEBM and more", "Faint")
+        kinds.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dv.addWidget(kinds)
+        self.file_choose_btn = QPushButton("Choose file")
+        _cls(self.file_choose_btn, "Primary")
+        self.file_choose_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.file_choose_btn.clicked.connect(self._choose_file)
+        dv.addWidget(self.file_choose_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        self.file_status = _label("", "Muted", wrap=True)
+        self.file_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.file_status.hide()
+        dv.addWidget(self.file_status)
+        lay.addWidget(drop)
+
+        self.file_results = QWidget()
+        rv = QVBoxLayout(self.file_results)
+        rv.setContentsMargins(0, 8, 0, 0)
+        rv.setSpacing(12)
+        self.file_title = _label("", "CardTitle", wrap=True)
+        rv.addWidget(self.file_title)
+
+        self.file_summary_box = QWidget()
+        sv = QVBoxLayout(self.file_summary_box)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(8)
+        sv.addWidget(_label("SUMMARY", "Eyebrow"))
+        summary_card = QFrame()
+        _cls(summary_card, "Card")
+        scv = QVBoxLayout(summary_card)
+        scv.setContentsMargins(20, 16, 20, 16)
+        self.file_summary = QLabel()
+        self.file_summary.setWordWrap(True)
+        self.file_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.file_summary.setStyleSheet(f"color: {TEXT}; font-size: 14px;")
+        scv.addWidget(self.file_summary)
+        sv.addWidget(summary_card)
+        rv.addWidget(self.file_summary_box)
+
+        rv.addWidget(_label("TRANSCRIPT", "Eyebrow"))
+        self.file_transcript = QPlainTextEdit()
+        self.file_transcript.setReadOnly(True)
+        self.file_transcript.setMinimumHeight(360)
+        self.file_transcript.setStyleSheet(
+            f"QPlainTextEdit {{ background: {GLASS}; border: 1px solid {LINE}; border-radius: 14px; padding: 14px; }}"
+        )
+        rv.addWidget(self.file_transcript)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.copy_summary_btn = QPushButton("Copy summary")
+        _cls(self.copy_summary_btn, "Ghost")
+        self.copy_summary_btn.clicked.connect(lambda: self._copy_text(self._file_result.summary if self._file_result else ""))
+        copy_tr = QPushButton("Copy transcript")
+        _cls(copy_tr, "Ghost")
+        copy_tr.clicked.connect(lambda: self._copy_text(self._file_result.transcript if self._file_result else ""))
+        save_btn = QPushButton("Save as text file")
+        _cls(save_btn, "Primary")
+        save_btn.clicked.connect(self._save_file_result)
+        for b in (self.copy_summary_btn, copy_tr, save_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            buttons.addWidget(b)
+        rv.addLayout(buttons)
+        self.file_results.hide()
+        lay.addWidget(self.file_results)
+        lay.addStretch()
+
+        # Keep a result and a running job across a theme switch (which rebuilds the UI).
+        if self._file_result is not None:
+            self._show_file_result(self._file_result)
+        if self._file_worker is not None:
+            self._set_file_busy(True, "Working...")
+        return page
+
+    def _choose_file(self) -> None:
+        exts = " ".join(f"*{e}" for e in sorted(filetranscribe.SUPPORTED_EXTS))
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose an audio or video file", str(Path.home()), f"Audio and video ({exts});;All files (*.*)"
+        )
+        if path:
+            self._start_file_transcription(path)
+
+    def _set_file_busy(self, busy: bool, message: str = "") -> None:
+        self.file_choose_btn.setEnabled(not busy)
+        self.file_choose_btn.setText("Working..." if busy else "Choose file")
+        self.file_status.setText(message)
+        self.file_status.setVisible(bool(message))
+
+    def _start_file_transcription(self, path: str) -> None:
+        if self._file_worker is not None:
+            self.toast.show_text("A file is already being transcribed")
+            return
+        if not filetranscribe.is_supported(path):
+            self.toast.show_text("That file type is not supported")
+            return
+        self._file_name = Path(path).name
+        self._set_file_busy(True, f"{self._file_name}: starting...")
+        worker = FileTranscribeWorker(path, self.config)
+        worker.progress.connect(lambda msg: self._set_file_busy(True, f"{self._file_name}: {msg}"))
+        worker.done.connect(self._on_file_done)
+        worker.failed.connect(self._on_file_failed)
+        worker.finished.connect(self._release_file_worker)
+        self._file_worker = worker
+        worker.start()
+
+    def _release_file_worker(self) -> None:
+        if self._file_worker is not None:
+            self._file_worker.deleteLater()
+        self._file_worker = None
+
+    def _on_file_done(self, result: object) -> None:
+        assert isinstance(result, filetranscribe.FileTranscript)
+        self._file_result = result
+        self._set_file_busy(False)
+        if not result.transcript.strip():
+            self.file_status.setText("No speech found in this file.")
+            self.file_status.show()
+            return
+        self._show_file_result(result)
+        self.toast.show_text("Transcript ready")
+
+    def _on_file_failed(self, message: str) -> None:
+        self._set_file_busy(False, message)
+
+    def _show_file_result(self, result: filetranscribe.FileTranscript) -> None:
+        minutes, seconds = divmod(int(round(result.duration_sec)), 60)
+        words = len(result.transcript.split())
+        self.file_title.setText(f"{self._file_name}  \u00b7  {minutes}:{seconds:02d}  \u00b7  {words:,} words")
+        if result.summary:
+            self.file_summary.setText(result.summary)
+            self.file_summary_box.show()
+        else:
+            self.file_summary_box.hide()
+        self.copy_summary_btn.setVisible(bool(result.summary))
+        self.file_transcript.setPlainText(result.transcript)
+        self.file_results.show()
+
+    def _copy_text(self, text: str) -> None:
+        if text:
+            pyperclip.copy(text)
+            self.toast.show_text("Copied")
+
+    def _save_file_result(self) -> None:
+        result = self._file_result
+        if result is None:
+            return
+        default = Path.home() / "Documents" / (Path(self._file_name).stem + " - transcript.txt")
+        path, _ = QFileDialog.getSaveFileName(self, "Save transcript", str(default), "Text file (*.txt)")
+        if not path:
+            return
+        body = result.transcript
+        if result.summary:
+            body = f"Summary\n\n{result.summary}\n\nTranscript\n\n{result.transcript}"
+        try:
+            Path(path).write_text(body + "\n", encoding="utf-8")
+        except OSError as exc:
+            self.toast.show_text(f"Could not save: {exc}")
+            return
+        self.toast.show_text("Saved")
 
     # ----- settings --------------------------------------------------------
 
@@ -1449,20 +1950,20 @@ class DashboardWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(18)
         lay.addWidget(_label("Settings", "PageTitle"))
-        lay.addWidget(_label("Changes save automatically.", "Muted"))
+
         lay.addSpacing(6)
 
         lay.addWidget(_label("APPEARANCE", "Eyebrow"))
         look = self._settings_card()
         self.theme_seg = Segmented([("system", "System"), ("light", "Light"), ("dark", "Dark")])
         self.theme_seg.changed.connect(self._on_theme_changed)
-        self._add_setting_row(look, "Theme", "System follows your Windows light or dark setting.", self.theme_seg)
+        self._add_setting_row(look, "Theme", "", self.theme_seg)
         self.chk_animated_bg = ToggleSwitch()
         self.chk_animated_bg.toggled.connect(self._on_animated_bg_changed)
-        self._add_setting_row(look, "Moving background", "A slow colour glow behind the dashboard.", self.chk_animated_bg)
+        self._add_setting_row(look, "Moving background", "", self.chk_animated_bg)
         self.chk_sounds = ToggleSwitch()
         self.chk_sounds.toggled.connect(self._schedule_save)
-        self._add_setting_row(look, "Sound effects", "A soft pop when you press and release your shortcut.", self.chk_sounds)
+        self._add_setting_row(look, "Sound effects", "", self.chk_sounds)
         lay.addWidget(look)
 
         lay.addWidget(_label("STARTUP", "Eyebrow"))
@@ -1470,7 +1971,7 @@ class DashboardWindow(QMainWindow):
         self.chk_autostart = ToggleSwitch()
         self.chk_autostart.toggled.connect(self._on_autostart_changed)
         boot_desc = (
-            "Opens quietly in the tray when you sign in, ready for your shortcut."
+            ""
             if autostart.is_supported()
             else "Available in the installed PageFlow app."
         )
@@ -1484,8 +1985,7 @@ class DashboardWindow(QMainWindow):
         self.chk_auto_update.toggled.connect(self._schedule_save)
         self.chk_auto_update.setEnabled(updater.can_update())
         update_desc = (
-            f"Version {__version__}. New versions download and install quietly, "
-            "never during a dictation."
+            f"Version {__version__}"
             if updater.can_update()
             else f"Version {__version__}. Available in the app installed with PageFlow-Setup."
         )
@@ -1494,7 +1994,7 @@ class DashboardWindow(QMainWindow):
         _cls(self.check_update_btn, "Ghost")
         self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.check_update_btn.clicked.connect(self.check_updates_requested.emit)
-        self._add_setting_row(upd, "Check for updates", "Look for a new version right now.", self.check_update_btn)
+        self._add_setting_row(upd, "Check for updates", "", self.check_update_btn)
         lay.addWidget(upd)
 
         lay.addWidget(_label("OFFLINE", "Eyebrow"))
@@ -1504,16 +2004,14 @@ class DashboardWindow(QMainWindow):
         self._add_setting_row(
             off,
             "Offline mode",
-            "Auto uses the local model when there is no internet or Gemini fails. "
-            "Always keeps your voice on this PC (slower, less accurate for Hinglish).",
+            "Auto: used when there is no internet. Always: your voice stays on this PC.",
             self.offline_seg,
         )
         self.offline_model_seg = Segmented([("base", "Base"), ("small", "Small")])
         self.offline_model_seg.changed.connect(self._schedule_save)
         installed = offline.installed_sizes()
         model_desc = (
-            f"Installed: {', '.join(installed)}. Small gets Hinglish right but takes about 8 s; "
-            "Base takes about 4 s but is weak on Hindi words."
+            "Small is better for Hinglish. Base is faster."
             if installed
             else f"No model found in {offline.models_dir()}."
         )
@@ -1525,7 +2023,7 @@ class DashboardWindow(QMainWindow):
         prov = self._settings_card()
         self.provider_seg = Segmented([("gemini", "Google Gemini"), ("openrouter", "OpenRouter")])
         self.provider_seg.changed.connect(self._on_provider_changed)
-        self._add_setting_row(prov, "Provider", "Where your audio is sent to be transcribed.", self.provider_seg)
+        self._add_setting_row(prov, "Provider", "", self.provider_seg)
 
         key_wrap = QWidget()
         kw = QHBoxLayout(key_wrap)
@@ -1565,7 +2063,7 @@ class DashboardWindow(QMainWindow):
         self.test_conn_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.test_conn_btn.clicked.connect(self._run_connection_test)
         mw.addWidget(self.test_conn_btn)
-        self._add_setting_row(prov, "Cleanup model", "Polishes the text after speech is recognised.", model_wrap)
+        self._add_setting_row(prov, "Cleanup model", "", model_wrap)
         lay.addWidget(prov)
         self.conn_status_lbl = _label("", "Faint")
         self.conn_status_lbl.setContentsMargins(4, 0, 0, 0)
@@ -1580,10 +2078,10 @@ class DashboardWindow(QMainWindow):
         for preset in HOTKEY_PRESETS:
             self.hotkey_combo.addItem(" + ".join(_hotkey_parts(preset)), preset)
         self.hotkey_combo.currentIndexChanged.connect(self._schedule_save)
-        self._add_setting_row(sc, "Dictation shortcut", "Works in every app.", self.hotkey_combo)
+        self._add_setting_row(sc, "Dictation shortcut", "", self.hotkey_combo)
         self.trigger_seg = Segmented([("hold", "Hold to talk"), ("toggle", "Press to toggle")])
         self.trigger_seg.changed.connect(self._schedule_save)
-        self._add_setting_row(sc, "Shortcut mode", "Hold while speaking, or press once to start and again to stop.", self.trigger_seg)
+        self._add_setting_row(sc, "Shortcut mode", "", self.trigger_seg)
         self.mic_combo = QComboBox()
         self.mic_combo.setMinimumWidth(260)
         self.mic_combo.setMaximumWidth(320)
@@ -1597,8 +2095,8 @@ class DashboardWindow(QMainWindow):
         pc = self._settings_card()
         self.chk_autopaste = ToggleSwitch()
         self.chk_restore_clip = ToggleSwitch()
-        self._add_setting_row(pc, "Paste automatically", "Types the text into the active window. Off: copy only.", self.chk_autopaste)
-        self._add_setting_row(pc, "Restore clipboard", "Puts back what you had copied before.", self.chk_restore_clip)
+        self._add_setting_row(pc, "Paste automatically", "Off: copy only.", self.chk_autopaste)
+        self._add_setting_row(pc, "Restore clipboard", "", self.chk_restore_clip)
         for chk in (self.chk_autopaste, self.chk_restore_clip):
             chk.toggled.connect(self._schedule_save)
         lay.addWidget(pc)
@@ -1636,6 +2134,13 @@ class DashboardWindow(QMainWindow):
         idx = self.hotkey_combo.findData(self.config.hotkey)
         if idx >= 0:
             self.hotkey_combo.setCurrentIndex(idx)
+        idx = self.command_combo.findData(self.config.command_hotkey)
+        if idx >= 0:
+            self.command_combo.setCurrentIndex(idx)
+        idx = self.ask_combo.findData(self.config.ask_hotkey)
+        self.ask_combo.setCurrentIndex(max(0, idx))
+        if self.contacts_input.toPlainText() != self.config.whatsapp_contacts:
+            self.contacts_input.setPlainText(self.config.whatsapp_contacts)
         self.trigger_seg.set_value(self.config.trigger_mode)
         idx = self.mic_combo.findData(self.config.mic_device_index)
         if idx >= 0:
@@ -1662,6 +2167,7 @@ class DashboardWindow(QMainWindow):
 
     def _refresh_meta(self) -> None:
         self._update_greeting()
+        self._update_command_page()
         lang = dict((m, t) for m, t, *_ in LANGUAGES).get(self.config.language_mode, "Auto")
         self.sidebar.set_status(self.config.hotkey, lang, bool(self.config.active_api_key()))
 
@@ -1705,6 +2211,11 @@ class DashboardWindow(QMainWindow):
         self._store_provider_fields()
         self.config.provider = self._active_provider
         self.config.hotkey = str(self.hotkey_combo.currentData() or "ctrl+space")
+        command = self.command_combo.currentData()
+        self.config.command_hotkey = str(command) if command is not None else ""
+        self.config.whatsapp_contacts = self.contacts_input.toPlainText().strip()
+        ask = self.ask_combo.currentData()
+        self.config.ask_hotkey = str(ask) if ask is not None else ""
         self.config.trigger_mode = self.trigger_seg.value()  # type: ignore[assignment]
         self.config.mic_device_index = self.mic_combo.currentData()
         self.config.auto_paste = self.chk_autopaste.isChecked()
@@ -1789,6 +2300,21 @@ class DashboardWindow(QMainWindow):
     def _copy_entry(self, entry: HistoryEntry) -> None:
         pyperclip.copy(entry.text)
         self.toast.show_text("Copied")
+
+    def _edit_entry(self, entry: HistoryEntry, text: str) -> None:
+        """Save a corrected dictation and learn the names or terms it fixed."""
+        old = entry.text
+        self.history.update(entry, text)
+        vocab, added = merge_vocabulary(self.config.custom_vocabulary, learned_terms(old, text))
+        if added:
+            was_loading, self._loading = self._loading, True
+            self.vocab_input.setText(vocab)
+            self._loading = was_loading
+            self._save_settings()  # saves now, and tells the app about the new words
+            self.toast.show_text("Learned: " + ", ".join(added))
+        else:
+            self.toast.show_text("Saved")
+        self.refresh_history(animate=False)
 
     def _delete_entry(self, entry: HistoryEntry) -> None:
         self.history.remove(entry)

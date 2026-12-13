@@ -30,7 +30,17 @@ A small floating pill shows when PageFlow is listening and working. You can also
   - *Auto* (default) uses it when there is no internet or the Gemini limit is reached, then switches back by itself.
   - *Always* keeps your voice on this PC. It is slower (about 8 s) and less accurate for Hinglish.
 - **Shortcut:** hold-to-talk or press-to-toggle, with presets like Ctrl+Space, Ctrl+Win, Alt+Space and F9.
-- **History:** every dictation is saved, with copy and delete.
+- **Commands:** select text in any app, hold Ctrl+Win+Alt and say what to change ("make it formal", "translate to Hindi", "turn this into bullet points"). With nothing selected, it writes new text at the cursor.
+- **Ask & Control:** with the same shortcut (or a separate one), ask a question and get the answer in a popup, or tell your PC what to do:
+  - open apps and websites, and search YouTube, Google, Amazon, Spotify, Maps and more
+  - find files on your PC
+  - draft a WhatsApp message (you press Enter to send)
+  - multi-step tasks like "open Notepad and write a poem"
+  - media keys, volume, folders and locking the PC
+
+  It never deletes files, sends messages, buys anything or installs software.
+- **Transcribe a file:** drop in a voice note, meeting or video and get a summary and transcript.
+- **History:** every dictation is saved, with copy, edit and delete. Names you correct are learned as custom words.
 - **Extras:** light and dark themes, a soft sound when recording starts and stops, start with Windows, and smooth scrolling.
 - **Other providers:** OpenRouter can be used instead of Gemini.
 
@@ -74,11 +84,15 @@ Installed copies find the new release within a few hours and update themselves.
 | Path | What it is |
 |---|---|
 | `src/pageflow/app.py` | Controller: shortcut, recording, transcription, tray, updates |
-| `src/pageflow/dashboard.py` | Dashboard window (home, history, language, settings) |
+| `src/pageflow/dashboard.py` | Dashboard window (home, language, commands, ask, transcribe, history, settings) |
 | `src/pageflow/floating_pill.py` | The floating status pill |
 | `src/pageflow/transcriber.py` | Gemini and OpenRouter transcription and cleanup |
 | `src/pageflow/live.py` | Live streaming transcription over WebSocket |
 | `src/pageflow/offline.py` | Local Whisper transcription |
+| `src/pageflow/actions.py` | The fixed list of PC actions for Ask & Control |
+| `src/pageflow/ask_popup.py` | Answer popup |
+| `src/pageflow/filetranscribe.py` | Transcribing audio and video files |
+| `src/pageflow/learning.py` | Learning custom words from History edits |
 | `src/pageflow/updater.py` | Automatic updates from GitHub releases |
 | `packaging/` | PyInstaller spec, Inno Setup script, build scripts |
 | `tests/` | Tests |

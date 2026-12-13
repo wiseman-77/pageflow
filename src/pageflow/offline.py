@@ -128,13 +128,19 @@ def clean_text(text: str, remove_fillers: bool) -> str:
 
 def transcribe_offline(wav_bytes: bytes, config: AppConfig) -> tuple[str, str]:
     """Return (text, model label) using the local Whisper model."""
+    return transcribe_samples(wav_to_samples(wav_bytes), config)
+
+
+def transcribe_samples(samples: np.ndarray, config: AppConfig, paragraphs: bool = False) -> tuple[str, str]:
+    """Transcribe 16 kHz mono float samples. paragraphs=True starts a new
+    paragraph after each long pause (for recorded files)."""
     size = resolve_size(config)
     if size is None:
         raise FileNotFoundError(f"No offline model in {models_dir()}")
     model = _get_model(size)
     language, prompt = decode_options(config.language_mode)
     segments, _info = model.transcribe(
-        wav_to_samples(wav_bytes),
+        samples,
         language=language,
         initial_prompt=prompt,
         beam_size=1,
@@ -144,7 +150,22 @@ def transcribe_offline(wav_bytes: bytes, config: AppConfig) -> tuple[str, str]:
         condition_on_previous_text=False,
         no_repeat_ngram_size=3,
         vad_filter=True,
-        without_timestamps=True,
+        without_timestamps=not paragraphs,
     )
-    text = " ".join(s.text.strip() for s in segments)
-    return clean_text(text, config.remove_fillers), f"whisper-{size} (offline)"
+    if not paragraphs:
+        text = " ".join(s.text.strip() for s in segments)
+        return clean_text(text, config.remove_fillers), f"whisper-{size} (offline)"
+    parts: list[str] = []
+    last_end = 0.0
+    for seg in segments:
+        piece = seg.text.strip()
+        if not piece:
+            continue
+        if parts and seg.start - last_end > 1.5:
+            parts.append("\n\n")
+        elif parts:
+            parts.append(" ")
+        parts.append(piece)
+        last_end = seg.end
+    paras = [clean_text(p, config.remove_fillers) for p in "".join(parts).split("\n\n")]
+    return "\n\n".join(p for p in paras if p), f"whisper-{size} (offline)"

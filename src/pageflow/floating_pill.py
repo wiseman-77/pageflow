@@ -276,6 +276,10 @@ class FloatingPill(QWidget):
     def set_audio_level(self, level: float) -> None:
         self._level = max(0.0, min(1.0, level))
 
+    def show_info(self, text: str, duration_ms: int = 2500) -> None:
+        """Short grey note next to the pill (used for command mode)."""
+        self.card.show_message(text, "info", self.geometry(), self._orientation, duration_ms=duration_ms)
+
     def set_state(self, state: PillState, message: str = "") -> None:
         self._reset_timer.stop()
         self._state = state

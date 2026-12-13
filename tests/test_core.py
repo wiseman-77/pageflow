@@ -694,3 +694,218 @@ def test_updater_download_checks_digest(monkeypatch, tmp_path) -> None:
         pass
     assert not (tmp_path / "PageFlow-Setup-1.3.0.exe").exists()
     assert not list(tmp_path.glob("*.part"))
+
+
+def _command_manager(hotkey: str, command: str, mode: str = "hold") -> tuple[GlobalHotkeyManager, list[str]]:
+    events: list[str] = []
+    mgr = GlobalHotkeyManager(
+        hotkey=hotkey,
+        trigger_mode=mode,  # type: ignore[arg-type]
+        on_start=lambda: events.append("start"),
+        on_stop=lambda: events.append("stop"),
+        on_toggle=lambda: events.append("toggle"),
+        command_hotkey=command,
+        on_command_start=lambda: events.append("command"),
+        on_command_toggle=lambda: events.append("command_toggle"),
+    )
+    return mgr, events
+
+
+def test_command_hotkey_upgrades_held_dictation() -> None:
+    mgr, events = _command_manager("ctrl+win", "ctrl+win+alt")
+    mgr._press_token("ctrl")
+    mgr._press_token("win")
+    mgr._press_token("alt")
+    assert events == ["start", "command"]
+    # Letting go of Alt ends the command; the dictation keys still held do nothing more.
+    mgr._release_token("alt")
+    mgr._release_token("win")
+    mgr._release_token("ctrl")
+    assert events == ["start", "command", "stop"]
+    # A plain dictation afterwards still works.
+    mgr._press_token("ctrl")
+    mgr._press_token("win")
+    mgr._release_token("win")
+    mgr._release_token("ctrl")
+    assert events == ["start", "command", "stop", "start", "stop"]
+
+
+def test_command_hotkey_wins_when_both_match_at_once() -> None:
+    mgr, events = _command_manager("ctrl+space", "ctrl+alt+space")
+    mgr._press_token("ctrl")
+    mgr._press_token("alt")
+    assert mgr._press_token("space") is True  # swallowed
+    assert events == ["command"]
+    assert mgr._release_token("space") is True
+    mgr._release_token("alt")
+    mgr._release_token("ctrl")
+    assert events == ["command", "stop"]
+
+
+def test_command_hotkey_off_and_toggle_mode() -> None:
+    mgr, events = _command_manager("ctrl+space", "")
+    mgr._press_token("ctrl")
+    mgr._press_token("alt")
+    mgr._press_token("space")
+    assert events == ["start"]
+
+    mgr, events = _command_manager("ctrl+space", "f10", mode="toggle")
+    mgr._press_token("f10")
+    mgr._release_token("f10")
+    assert events == ["command_toggle"]
+
+
+def test_assistant_payload_and_reply_parsing() -> None:
+    from pageflow.transcriber import build_gemini_assistant_payload, parse_assistant_reply, strip_code_fence
+
+    payload = build_gemini_assistant_payload(b"RIFF", "hello wrld", "PageFlow")
+    system = payload["systemInstruction"]["parts"][0]["text"]
+    assert "ACTION" in system and "ANSWER" in system and "PageFlow" in system
+    parts = payload["contents"][0]["parts"]
+    assert parts[0]["inlineData"]["mimeType"] == "audio/wav"
+    assert "hello wrld" in parts[1]["text"]
+    assert "tools" not in payload
+    assert build_gemini_assistant_payload(b"RIFF", "", search=True)["tools"] == [{"google_search": {}}]
+    assert strip_code_fence("```text\nHi there\n```") == "Hi there"
+
+    r = parse_assistant_reply("TEXT\nCould you please send it?", has_selection=True)
+    assert (r.kind, r.text) == ("text", "Could you please send it?")
+    r = parse_assistant_reply("ANSWER\nQ: What is 2+2?\n\n**4**", has_selection=False)
+    assert (r.kind, r.question, r.text) == ("answer", "What is 2+2?", "**4**")
+    r = parse_assistant_reply('ACTION {"action": "open_app", "name": "WhatsApp"}', has_selection=False)
+    assert r.kind == "action" and r.actions == [{"action": "open_app", "name": "WhatsApp"}]
+    r = parse_assistant_reply('ACTION [{"action": "open_app", "name": "Notepad"}, {"action": "wait", "seconds": 2}]', False)
+    assert [a["action"] for a in r.actions] == ["open_app", "wait"]
+    r = parse_assistant_reply("ANSWER\nQ: (nothing heard)", has_selection=False)
+    assert (r.kind, r.text) == ("answer", "")
+    # No keyword: a selection means an edit, otherwise an answer.
+    assert parse_assistant_reply("Shorter text.", has_selection=True).kind == "text"
+    assert parse_assistant_reply("Canberra.", has_selection=False).kind == "answer"
+
+
+def test_learned_terms_from_corrections() -> None:
+    from pageflow.learning import learned_terms, merge_vocabulary
+
+    assert learned_terms("I met arjoon at the page flow office.", "I met Arjun at the PageFlow office.") == [
+        "Arjun",
+        "PageFlow",
+    ]
+    assert learned_terms("buy the iphone 15", "buy the iPhone 15") == ["iPhone"]
+    # Everyday fixes and sentence-start capitals are not learned.
+    assert learned_terms("their going home", "They are going home") == []
+    assert learned_terms("Kal milte hain", "Kal milte hai") == []
+    assert merge_vocabulary("PageFlow, Arjun", ["arjun", "Zephyr"]) == (
+        "PageFlow, Arjun, Zephyr",
+        ["Zephyr"],
+    )
+
+
+def test_history_update_saves(tmp_path) -> None:
+    from pageflow.config import HistoryEntry, HistoryStore
+
+    store = HistoryStore(path=tmp_path / "h.json")
+    entry = HistoryEntry(text="old", language_mode="auto", provider="gemini", model="m", duration_sec=1.0)
+    store.add(entry)
+    store.update(entry, "new")
+    assert HistoryStore(path=tmp_path / "h.json").entries[0].text == "new"
+
+
+def test_mode_hotkey_equal_to_dictation_is_ignored() -> None:
+    mgr, _ = _command_manager("ctrl+win", "ctrl+win+alt")
+    mgr.update_config("ctrl+win", "hold", "ctrl+win")
+    assert mgr._mode_keys["command"] == set()
+    mgr.update_config("ctrl+win", "hold", "ctrl+win+alt")
+    assert mgr._mode_keys["command"] == {"ctrl", "win", "alt"}
+
+
+def test_file_reply_parsing_and_wav() -> None:
+    import numpy as np
+
+    from pageflow.filetranscribe import is_supported, parse_file_reply, samples_to_wav
+
+    reply = "=== SUMMARY ===\n- Launch Friday\n=== TRANSCRIPT ===\nOkay team, quick update."
+    assert parse_file_reply(reply) == ("Okay team, quick update.", "- Launch Friday")
+    assert parse_file_reply("Plain transcript") == ("Plain transcript", "")
+    assert is_supported("call.M4A") and is_supported("clip.mkv") and not is_supported("notes.txt")
+    wav = samples_to_wav(np.zeros(16000, dtype=np.float32))
+    assert wav[:4] == b"RIFF" and len(wav) == 44 + 32000
+
+
+def test_pc_actions_parse_and_match() -> None:
+    from pageflow.actions import ActionError, find_app, normalize_url, parse_action, run_action
+
+    assert parse_action('ACTION {"action": "open_app", "name": "WhatsApp"}') == {"action": "open_app", "name": "WhatsApp"}
+    assert parse_action('```\nACTION {"action": "lock_pc"}\n```') == {"action": "lock_pc"}
+    assert parse_action("Q: hi\n\nHello") is None
+    assert parse_action("ACTION not json") is None
+
+    apps = {
+        "whatsapp": "5319275A.WhatsAppDesktop!App",
+        "google chrome": "Chrome",
+        "visual studio code": "Code",
+        "uninstall chrome helper": "X",
+        "calculator": "Calc!App",
+    }
+    assert find_app("WhatsApp app", apps) == ("whatsapp", "5319275A.WhatsAppDesktop!App")
+    assert find_app("chrome", apps) == ("google chrome", "Chrome")
+    assert find_app("VS Code", apps) == ("visual studio code", "Code")
+    assert find_app("calculater", apps) == ("calculator", "Calc!App")
+    assert find_app("telegram", apps) is None
+
+    assert normalize_url("youtube.com") == "https://youtube.com"
+    for bad in ("file:///C:/Windows", "javascript:alert(1)", "not a site"):
+        try:
+            normalize_url(bad)
+        except ActionError:
+            pass
+        else:
+            raise AssertionError(bad)
+    try:
+        run_action({"action": "delete_files", "path": "C:/"})
+    except ActionError:
+        pass
+    else:
+        raise AssertionError("unknown actions must be refused")
+
+
+
+def test_site_search_files_and_contacts() -> None:
+    from pageflow.actions import find_contact, parse_actions, parse_contacts, rank_files, site_search_url
+
+    assert site_search_url("youtube", "lofi music") == "https://www.youtube.com/results?search_query=lofi+music"
+    assert site_search_url("YouTube.com", "x") == "https://www.youtube.com/results?search_query=x"
+    assert site_search_url("amazon", "boat earphones") == "https://www.amazon.in/s?k=boat+earphones"
+    assert site_search_url("maps", "cafes near me") == "https://www.google.com/maps/search/cafes%20near%20me"
+    assert site_search_url("myntra.com", "white shoes") == "https://www.google.com/search?q=site%3Amyntra.com+white+shoes"
+
+    contacts = parse_contacts("Arjun Sharma: +91 98765 43210\nMom = 9876501234\nno number here\nShort: 123")
+    assert contacts == {"arjun sharma": "919876543210", "mom": "9876501234"}
+    assert find_contact("Arjun", contacts) == "919876543210"
+    assert find_contact("mom", contacts) == "9876501234"
+    assert find_contact("Priya", contacts) is None
+
+    paths = [
+        r"C:\Users\me\Documents\Resume 2024.docx",
+        r"C:\Users\me\Downloads\resume.pdf",
+        r"C:\Users\me\code\node_modules\x\resume.js",
+        r"C:\Users\me\.cache\resume.txt",
+        r"C:\Users\me\Pictures\resume.png",
+    ]
+    ranked = rank_files(paths, ["resume"], "any")
+    assert ranked[0].endswith("resume.pdf") and not any("node_modules" in p or ".cache" in p for p in ranked)
+    assert rank_files(paths, ["resume"], "pdf") == [r"C:\Users\me\Downloads\resume.pdf"]
+
+    many = "ACTION [" + ",".join('{"action": "wait", "seconds": 1}' for _ in range(7)) + "]"
+    assert len(parse_actions(many)) == 4  # capped at MAX_STEPS
+
+
+def test_separate_ask_hotkey() -> None:
+    from pageflow.hotkey import GlobalHotkeyManager
+
+    m = GlobalHotkeyManager("ctrl+win", "hold", lambda: None, lambda: None, lambda: None,
+                            command_hotkey="ctrl+win+alt", ask_hotkey="")
+    assert m._mode_keys["ask"] == set()  # default: same as the command shortcut
+    m.update_config("ctrl+win", "hold", "ctrl+win+alt", "ctrl+win+shift")
+    assert m._mode_keys["ask"] and m._mode_keys["ask"] != m._mode_keys["command"]
+    m.update_config("ctrl+win", "hold", "ctrl+win+alt", "ctrl+win+alt")
+    assert m._mode_keys["ask"] == set()  # same keys as commands are ignored

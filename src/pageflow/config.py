@@ -50,6 +50,27 @@ HOTKEY_PRESETS = [
     "f9",
 ]
 
+# Command shortcut: one shortcut for everything except plain dictation. Say
+# what to do with the selected text, ask a question, or tell the PC what to do.
+# "" turns command mode off. ctrl+win+alt adds Alt to the ctrl+win dictation
+# shortcut, so pressing Alt during a dictation switches it to a command.
+COMMAND_HOTKEY_PRESETS = [
+    "ctrl+win+alt",
+    "ctrl+alt+space",
+    "alt+shift+space",
+    "f10",
+    "",
+]
+
+# Ask shortcut: "" uses the command shortcut for questions too. A separate
+# shortcut only answers questions and runs PC actions (it never edits text).
+ASK_HOTKEY_PRESETS = [
+    "",
+    "ctrl+win+shift",
+    "alt+shift+q",
+    "f11",
+]
+
 
 def get_app_data_dir() -> Path:
     """Return the per-user configuration directory."""
@@ -99,6 +120,10 @@ class AppConfig:
     openrouter_model: str = "google/gemini-2.5-flash"
     language_mode: LanguageMode = "auto"
     hotkey: str = "ctrl+space"
+    command_hotkey: str = "ctrl+win+alt"  # "" turns command mode off
+    ask_hotkey: str = ""  # "" = same as the command shortcut
+    # WhatsApp numbers for "message <name> on WhatsApp", one "Name: number" per line.
+    whatsapp_contacts: str = ""
     trigger_mode: TriggerMode = "hold"
     auto_paste: bool = True
     remove_fillers: bool = True
@@ -176,6 +201,11 @@ class HistoryStore:
         self.entries.insert(0, entry)
         if len(self.entries) > self.max_items:
             self.entries = self.entries[: self.max_items]
+        self._save()
+
+    def update(self, entry: HistoryEntry, text: str) -> None:
+        """Replace one entry's text (after the user corrects it)."""
+        entry.text = text
         self._save()
 
     def remove(self, entry: HistoryEntry) -> None:
