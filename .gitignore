@@ -15,3 +15,6 @@ models/
 # Local secrets and settings
 .env
 config.json
+
+# Installer output
+release/
