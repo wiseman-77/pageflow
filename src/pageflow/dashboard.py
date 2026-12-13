@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from .audio import list_input_devices
-from . import autostart, offline
+from . import __version__, autostart, offline, updater
 from .config import (
     GEMINI_MODELS,
     HOTKEY_PRESETS,
@@ -1042,6 +1042,7 @@ class DashboardWindow(QMainWindow):
 
     config_updated = Signal(object)
     test_dictation_requested = Signal()
+    check_updates_requested = Signal()
 
     def __init__(self, config: AppConfig, history: HistoryStore) -> None:
         super().__init__()
@@ -1451,6 +1452,25 @@ class DashboardWindow(QMainWindow):
         self._add_setting_row(boot, "Start with Windows", boot_desc, self.chk_autostart)
         lay.addWidget(boot)
 
+        lay.addWidget(_label("UPDATES", "Eyebrow"))
+        upd = self._settings_card()
+        self.chk_auto_update = ToggleSwitch()
+        self.chk_auto_update.toggled.connect(self._schedule_save)
+        self.chk_auto_update.setEnabled(updater.can_update())
+        update_desc = (
+            f"Version {__version__}. New versions download and install quietly, "
+            "never during a dictation."
+            if updater.can_update()
+            else f"Version {__version__}. Available in the app installed with PageFlow-Setup."
+        )
+        self._add_setting_row(upd, "Automatic updates", update_desc, self.chk_auto_update)
+        self.check_update_btn = QPushButton("Check now")
+        _cls(self.check_update_btn, "Ghost")
+        self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_update_btn.clicked.connect(self.check_updates_requested.emit)
+        self._add_setting_row(upd, "Check for updates", "Look for a new version right now.", self.check_update_btn)
+        lay.addWidget(upd)
+
         lay.addWidget(_label("OFFLINE", "Eyebrow"))
         off = self._settings_card()
         self.offline_seg = Segmented([("off", "Off"), ("auto", "Auto"), ("always", "Always")])
@@ -1602,6 +1622,7 @@ class DashboardWindow(QMainWindow):
         self.theme_seg.set_value(self.config.theme if self.config.theme in ("system", "light", "dark") else "system")
         self.chk_animated_bg.setChecked(self.config.animated_background)
         self.chk_sounds.setChecked(self.config.sound_effects)
+        self.chk_auto_update.setChecked(self.config.auto_update)
         self.chk_autostart.setChecked(autostart.is_enabled())
         self.offline_seg.set_value(self.config.offline_mode if self.config.offline_mode in ("off", "auto", "always") else "auto")
         self.offline_model_seg.set_value(self.config.offline_model if self.config.offline_model in offline.OFFLINE_SIZES else "small")
@@ -1640,6 +1661,11 @@ class DashboardWindow(QMainWindow):
             self.config.openrouter_api_key = key
             self.config.openrouter_model = model or OPENROUTER_MODELS[0]
 
+    def show_update_status(self, message: str) -> None:
+        """Result of a manual update check, shown as a toast when the window is open."""
+        if self.isVisible():
+            self.toast.show_text(message)
+
     def sync_language_badge(self, mode: LanguageMode) -> None:
         """Called by the app when the language is switched from the pill or tray."""
         self._apply_language(mode, animate=self.isVisible())
@@ -1663,6 +1689,7 @@ class DashboardWindow(QMainWindow):
         self.config.theme = self.theme_seg.value()
         self.config.animated_background = self.chk_animated_bg.isChecked()
         self.config.sound_effects = self.chk_sounds.isChecked()
+        self.config.auto_update = self.chk_auto_update.isChecked()
         self.config.offline_mode = self.offline_seg.value()
         self.config.offline_model = self.offline_model_seg.value()
         self.config.save()

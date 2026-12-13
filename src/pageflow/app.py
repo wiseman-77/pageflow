@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import sys
 import time
+from pathlib import Path
 from typing import get_args
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
@@ -16,7 +17,7 @@ from .config import AppConfig, HistoryEntry, HistoryStore, LanguageMode
 from .dashboard import DashboardWindow
 from .floating_pill import FloatingPill
 from .hotkey import GlobalHotkeyManager, paste_text_to_active_window
-from . import offline
+from . import __version__, offline, updater
 from .live import LiveTranscriber
 from .sounds import play_pop
 from .transcriber import TranscriptionError, TranscriptionResult, finalize_live_text, prewarm, transcribe_audio
@@ -108,6 +109,26 @@ class TranscribeWorker(QThread):
             raise
 
 
+class UpdateWorker(QThread):
+    """Checks GitHub for a newer release and downloads its setup off the UI thread."""
+
+    ready = Signal(str, str)  # setup path, version
+    finished_check = Signal(str)  # "latest", "error: ..." or "found"
+
+    def run(self) -> None:
+        try:
+            info = updater.check_for_update()
+            if info is None:
+                self.finished_check.emit("latest")
+                return
+            path = updater.download_setup(info)
+        except Exception as exc:
+            self.finished_check.emit(f"error: {exc}")
+            return
+        self.finished_check.emit("found")
+        self.ready.emit(str(path), info.version)
+
+
 class PageFlowController(QObject):
     """Bridges background hotkey/audio threads safely onto the Qt UI thread."""
 
@@ -149,6 +170,7 @@ class PageFlowController(QObject):
 
         self.dashboard.config_updated.connect(self._on_config_updated)
         self.dashboard.test_dictation_requested.connect(self.toggle_recording)
+        self.dashboard.check_updates_requested.connect(lambda: self.check_for_updates(manual=True))
 
         self._setup_tray()
         self._apply_ui_meta()
@@ -163,6 +185,85 @@ class PageFlowController(QObject):
             self.open_dashboard()
         if self.config.offline_mode == "always":
             offline.preload(self.config)
+
+        self._update_worker: UpdateWorker | None = None
+        self._pending_update: tuple[str, str] | None = None
+        self._manual_check = False
+        self._update_timer = QTimer(self)
+        self._update_timer.timeout.connect(self.check_for_updates)
+        if updater.can_update():
+            QTimer.singleShot(updater.FIRST_CHECK_DELAY_MS, self.check_for_updates)
+            self._update_timer.start(updater.CHECK_INTERVAL_MS)
+        if updater.UPDATED_FLAG in sys.argv:
+            QTimer.singleShot(1500, lambda: self._show_notice(f"PageFlow updated to version {__version__}."))
+
+    # ----- updates -------------------------------------------------------
+
+    def check_for_updates(self, manual: bool = False) -> None:
+        """Look for a newer release. Automatic checks respect the setting; a
+        manual check (from Settings) always runs and reports its result."""
+        if not updater.can_update():
+            if manual:
+                self._report_update("Updates work in the installed PageFlow app.")
+            return
+        if not manual and not self.config.auto_update:
+            return
+        if self._update_worker is not None or self._pending_update is not None:
+            if manual:
+                self._report_update("Already updating...")
+            return
+        self._manual_check = manual
+        worker = UpdateWorker(self)
+        worker.ready.connect(self._on_update_ready)
+        worker.finished_check.connect(self._on_update_checked)
+        worker.finished.connect(self._release_update_worker)
+        self._update_worker = worker
+        if manual:
+            self._report_update("Checking for updates...")
+        worker.start()
+
+    def _report_update(self, message: str) -> None:
+        if self.dashboard.isVisible():
+            self.dashboard.show_update_status(message)
+        else:
+            self._show_notice(message)
+
+    def _release_update_worker(self) -> None:
+        if self._update_worker is not None:
+            self._update_worker.deleteLater()
+        self._update_worker = None
+
+    def _on_update_checked(self, result: str) -> None:
+        if not self._manual_check:
+            return
+        if result == "latest":
+            self._report_update(f"You have the latest version ({__version__}).")
+        elif result.startswith("error"):
+            self._report_update("Could not check for updates. Check your internet.")
+
+    def _on_update_ready(self, path: str, version: str) -> None:
+        self._pending_update = (path, version)
+        self._install_update_when_idle()
+
+    def _busy(self) -> bool:
+        return self.recorder.is_recording or bool(self._workers)
+
+    def _install_update_when_idle(self) -> None:
+        """Never interrupt a dictation: wait until nothing is recording or transcribing."""
+        if self._pending_update is None:
+            return
+        if self._busy():
+            QTimer.singleShot(5000, self._install_update_when_idle)
+            return
+        path, version = self._pending_update
+        self._show_notice(f"Updating PageFlow to version {version}. It will reopen in a moment.")
+        try:
+            updater.launch_installer(Path(path))
+        except Exception as exc:
+            self._pending_update = None
+            self._show_notice(f"Update failed to start: {exc}")
+            return
+        QTimer.singleShot(2500, self.quit)
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(app_icon(), self.app)
@@ -180,6 +281,11 @@ class PageFlowController(QObject):
         cycle_lang_act = QAction("Cycle Language (Auto / EN / HI / Hinglish)", menu)
         cycle_lang_act.triggered.connect(self.cycle_language)
         menu.addAction(cycle_lang_act)
+
+        if updater.can_update():
+            update_act = QAction("Check for Updates", menu)
+            update_act.triggered.connect(lambda: self.check_for_updates(manual=True))
+            menu.addAction(update_act)
 
         menu.addSeparator()
         quit_act = QAction("Quit PageFlow", menu)

@@ -110,6 +110,7 @@ class AppConfig:
     theme: str = "system"  # "system", "light" or "dark"
     animated_background: bool = True
     sound_effects: bool = True  # pop when the shortcut is pressed and released
+    auto_update: bool = True  # installed app checks GitHub releases and updates itself
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":

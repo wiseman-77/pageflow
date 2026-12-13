@@ -5,8 +5,11 @@
 # 2. Compiles packaging\installer.iss with that zip's SHA-256 and size
 # Upload the zip to a GitHub release tagged v<version>; the setup exe downloads it from there.
 
+param([string]$AppDir = "")
+
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
+if (-not $AppDir) { $AppDir = "$root\dist\PageFlow" }
 $version = (Select-String -Path "$root\src\pageflow\__init__.py" -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
 $release = "$root\release"
 New-Item -ItemType Directory -Force $release | Out-Null
@@ -21,7 +24,7 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for f in files:
             p = os.path.join(d, f)
             z.write(p, os.path.relpath(p, src))
-"@ "$root\dist\PageFlow" $zip
+"@ $AppDir $zip
 
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zip).Length

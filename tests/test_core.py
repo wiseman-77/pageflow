@@ -639,3 +639,58 @@ def test_smooth_scroll_glides_to_target() -> None:
     notch(120 * 50)  # far past the top clamps to 0
     assert area._target == 0
     area.close()
+
+
+def test_updater_version_compare_and_release_parsing() -> None:
+    from pageflow import updater as U
+
+    assert U.parse_version("v1.2.10") == (1, 2, 10)
+    assert U.parse_version("1.1.0-beta") == (1, 1, 0)
+    assert U.is_newer("v1.1.0", "1.0.0")
+    assert U.is_newer("1.0.10", "1.0.9")
+    assert not U.is_newer("v1.0.0", "1.0.0")
+    assert not U.is_newer("garbage", "1.0.0")
+
+    release = {
+        "tag_name": "v1.2.0",
+        "assets": [
+            {"name": "PageFlow-1.2.0-win64.zip", "browser_download_url": "https://x/zip"},
+            {"name": "PageFlow-Setup.exe", "browser_download_url": "https://x/setup", "digest": "sha256:ABC"},
+        ],
+    }
+    info = U.parse_release(release)
+    assert info is not None and info.version == "1.2.0" and info.setup_url == "https://x/setup"
+    assert info.sha256 == "abc"
+    assert U.parse_release({"tag_name": "v2.0.0", "assets": []}) is None
+    assert U.parse_release({**release, "prerelease": True}) is None
+    # A source checkout is not an installed copy, so it never updates itself.
+    assert not U.can_update()
+
+
+def test_updater_download_checks_digest(monkeypatch, tmp_path) -> None:
+    import hashlib
+
+    from pageflow import updater as U
+
+    payload = b"MZ fake setup bytes"
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(U.urllib.request, "urlopen", lambda req, timeout=0: _Resp(payload))
+    good = U.UpdateInfo("1.2.0", "https://x/setup", hashlib.sha256(payload).hexdigest())
+    path = U.download_setup(good, dest_dir=tmp_path)
+    assert path.read_bytes() == payload and path.name == "PageFlow-Setup-1.2.0.exe"
+
+    bad = U.UpdateInfo("1.3.0", "https://x/setup", "0" * 64)
+    try:
+        U.download_setup(bad, dest_dir=tmp_path)
+        raise AssertionError("expected UpdateError")
+    except U.UpdateError:
+        pass
+    assert not (tmp_path / "PageFlow-Setup-1.3.0.exe").exists()
+    assert not list(tmp_path.glob("*.part"))
