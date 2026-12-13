@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# PyInstaller output
+build/
+dist/
+
+# Whisper models (large; download separately into models/)
+models/
+
+# Local secrets and settings
+.env
+config.json

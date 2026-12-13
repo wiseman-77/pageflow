@@ -1,0 +1,641 @@
+"""Unit tests for PageFlow core logic (config, WAV encoding, prompts, payloads, hotkeys)."""
+
+from __future__ import annotations
+
+import io
+import wave
+from pathlib import Path
+
+import numpy as np
+
+from pageflow.audio import pcm_to_wav_bytes
+from pageflow.config import AppConfig, HistoryEntry, HistoryStore
+from pageflow.hotkey import GlobalHotkeyManager, parse_hotkey, vk_to_token
+from pageflow.transcriber import (
+    _extract_gemini_text,
+    _extract_openrouter_text,
+    build_gemini_payload,
+    build_openrouter_payload,
+    build_system_prompt,
+)
+
+
+def test_config_roundtrip(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.json"
+    cfg = AppConfig(
+        provider="openrouter",
+        openrouter_api_key="or-key-123",
+        language_mode="hinglish",
+        hotkey="alt+space",
+        trigger_mode="toggle",
+    )
+    cfg.save(cfg_file)
+    loaded = AppConfig.load(cfg_file)
+    assert loaded.provider == "openrouter"
+    assert loaded.active_api_key() == "or-key-123"
+    assert loaded.language_mode == "hinglish"
+    assert loaded.hotkey == "alt+space"
+    assert loaded.trigger_mode == "toggle"
+
+
+def test_history_store(tmp_path: Path) -> None:
+    hist_file = tmp_path / "history.json"
+    store = HistoryStore(path=hist_file, max_items=2)
+    store.add(HistoryEntry(text="first", language_mode="english", provider="gemini", model="gemini-2.5-flash", duration_sec=1.2))
+    store.add(HistoryEntry(text="second", language_mode="hindi", provider="gemini", model="gemini-2.5-flash", duration_sec=2.0))
+    store.add(HistoryEntry(text="third", language_mode="hinglish", provider="openrouter", model="google/gemini-2.5-flash", duration_sec=1.5))
+
+    reloaded = HistoryStore(path=hist_file, max_items=2)
+    assert [e.text for e in reloaded.entries] == ["third", "second"]
+
+
+def test_pcm_to_wav_bytes() -> None:
+    samples = np.zeros(1600, dtype=np.float32)
+    wav_bytes = pcm_to_wav_bytes(samples, sample_rate=16000)
+    assert len(wav_bytes) > 44
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 16000
+        assert wf.getnframes() == 1600
+
+
+def test_three_language_prompts() -> None:
+    auto_prompt = build_system_prompt("auto", custom_vocabulary="PageFlow")
+    assert "English" in auto_prompt
+    assert "Devanagari" in auto_prompt
+    assert "Hinglish" in auto_prompt
+    assert "PageFlow" in auto_prompt
+
+    hinglish_prompt = build_system_prompt("hinglish")
+    assert "Romanized Hinglish" in hinglish_prompt
+
+
+def test_payloads_and_extractors() -> None:
+    wav_bytes = b"RIFF0000WAVE"
+    gem = build_gemini_payload(wav_bytes, "auto")
+    assert gem["contents"][0]["parts"][0]["inlineData"]["mimeType"] == "audio/wav"
+
+    or_payload = build_openrouter_payload(wav_bytes, "google/gemini-2.5-flash", "hindi")
+    assert or_payload["model"] == "google/gemini-2.5-flash"
+    assert or_payload["messages"][1]["content"][1]["type"] == "input_audio"
+
+    assert _extract_gemini_text({"candidates": [{"content": {"parts": [{"text": "Namaste"}]}}]}) == "Namaste"
+    assert _extract_openrouter_text({"choices": [{"message": {"content": "Hello bhai"}}]}) == "Hello bhai"
+
+
+def test_parse_hotkey() -> None:
+    assert parse_hotkey("ctrl+shift+space") == {"ctrl", "shift", "space"}
+    assert parse_hotkey("right_alt") == {"right_alt"}
+
+
+def _manager(hotkey: str, mode: str = "hold") -> tuple[GlobalHotkeyManager, list[str]]:
+    events: list[str] = []
+    mgr = GlobalHotkeyManager(
+        hotkey=hotkey,
+        trigger_mode=mode,  # type: ignore[arg-type]
+        on_start=lambda: events.append("start"),
+        on_stop=lambda: events.append("stop"),
+        on_toggle=lambda: events.append("toggle"),
+    )
+    return mgr, events
+
+
+def test_vk_to_token() -> None:
+    assert vk_to_token(0x20) == "space"
+    assert vk_to_token(0xA2) == "ctrl"
+    assert vk_to_token(0xA5) == "right_alt"
+    assert vk_to_token(0x78) == "f9"
+    assert vk_to_token(0x41) == "a"
+    assert vk_to_token(0x5B) == "win"
+    assert vk_to_token(0x5D) is None  # menu key: not tracked
+
+
+def test_trigger_key_swallowed_only_during_combo() -> None:
+    mgr, events = _manager("ctrl+space")
+    # Plain Space reaches apps.
+    assert mgr._press_token("space") is False
+    assert mgr._release_token("space") is False
+    # Ctrl itself is never swallowed; Space while Ctrl is held is.
+    assert mgr._press_token("ctrl") is False
+    assert mgr._press_token("space") is True
+    assert mgr._press_token("space") is True  # auto-repeat
+    assert mgr._release_token("ctrl") is False
+    assert mgr._press_token("space") is True  # repeat after Ctrl let go
+    assert mgr._release_token("space") is True
+    assert events == ["start", "stop"]
+    # Afterwards Space is normal again.
+    assert mgr._press_token("space") is False
+    assert mgr._release_token("space") is False
+
+
+def test_space_held_before_ctrl_is_not_swallowed_on_release() -> None:
+    mgr, _ = _manager("ctrl+space")
+    assert mgr._press_token("space") is False
+    mgr._press_token("ctrl")
+    # Apps saw this Space go down, so they must also see it go up.
+    assert mgr._release_token("space") is False
+
+
+def test_modifier_only_hotkey_swallows_nothing() -> None:
+    mgr, events = _manager("right_alt", mode="toggle")
+    assert mgr._press_token("right_alt") is False
+    assert mgr._release_token("right_alt") is False
+    assert events == ["toggle"]
+
+
+def test_win32_filter_suppresses_through_pynput() -> None:
+    import types
+
+    import pytest
+
+    mgr, events = _manager("ctrl+space")
+
+    class FakeListener:
+        def suppress_event(self) -> None:
+            raise RuntimeError("suppressed")
+
+    mgr._listener = FakeListener()  # type: ignore[assignment]
+    down, up = 0x0100, 0x0101
+
+    def ev(vk: int, flags: int = 0) -> types.SimpleNamespace:
+        return types.SimpleNamespace(vkCode=vk, flags=flags)
+
+    assert mgr._win32_event_filter(down, ev(0x5D)) is True  # untracked key passes
+    assert mgr._win32_event_filter(down, ev(0xA2)) is False  # ctrl handled, not suppressed
+    with pytest.raises(RuntimeError):
+        mgr._win32_event_filter(down, ev(0x20))  # space suppressed
+    with pytest.raises(RuntimeError):
+        mgr._win32_event_filter(up, ev(0x20))
+    assert mgr._win32_event_filter(up, ev(0xA2)) is False
+    assert events == ["start", "stop"]
+    mgr._listener = None
+
+
+def _fake_post(calls: list[tuple[str, dict]], replies: dict[str, object]):
+    from pageflow.transcriber import TranscriptionError
+
+    def fake(url, payload, headers, label, timeout, extractor):
+        calls.append((url, payload))
+        for model, reply in replies.items():
+            if f"/{model}:" in url:
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        raise TranscriptionError("unexpected url")
+
+    return fake
+
+
+def _quota():
+    from pageflow.transcriber import TranscriptionError
+
+    return TranscriptionError("429", status=429, retryable=True)
+
+
+def test_gemini_fast_single_call_by_default(monkeypatch) -> None:
+    import pageflow.transcriber as T
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(T, "_post_json", _fake_post(calls, {"gemini-3.5-flash-lite": "Hello bhai"}))
+    res = T.transcribe_audio(b"RIFF", AppConfig(gemini_api_key="k", language_mode="hinglish"))
+    assert res.text == "Hello bhai" and res.model == "gemini-3.5-flash-lite"
+    assert len(calls) == 1 and "inlineData" in calls[0][1]["contents"][0]["parts"][0]
+
+
+def test_gemini_quota_falls_back_to_next_model(monkeypatch) -> None:
+    import pageflow.transcriber as T
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(T, "_post_json", _fake_post(calls, {
+        "gemini-3.5-flash-lite": _quota(),
+        "gemini-flash-lite-latest": "From backup",
+    }))
+    res = T.transcribe_audio(b"RIFF", AppConfig(gemini_api_key="k"))
+    assert res.text == "From backup" and res.model == "gemini-flash-lite-latest"
+
+
+def test_gemini_all_general_models_out_uses_two_step(monkeypatch) -> None:
+    import pageflow.transcriber as T
+
+    calls: list[tuple[str, dict]] = []
+    replies = {m: _quota() for m in T.GEMINI_MODELS}
+    replies = {"gemini-3.5-transcribe": "um hello bhai", **replies}
+    monkeypatch.setattr(T, "_post_json", _fake_post(calls, replies))
+    # Cleanup also hits the exhausted model, so the raw words come back.
+    res = T.transcribe_audio(b"RIFF", AppConfig(gemini_api_key="k"))
+    assert res.text == "um hello bhai"
+    stt_payload = [p for u, p in calls if "/gemini-3.5-transcribe:" in u][0]
+    assert "systemInstruction" not in stt_payload  # transcribe models reject it
+
+
+def test_gemini_bad_key_does_not_try_other_models(monkeypatch) -> None:
+    import pageflow.transcriber as T
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(T, "_post_json", _fake_post(calls, {
+        "gemini-3.5-flash-lite": T.TranscriptionError("bad key", status=403),
+    }))
+    try:
+        T.transcribe_audio(b"RIFF", AppConfig(gemini_api_key="k"))
+    except T.TranscriptionError as exc:
+        assert "bad key" in str(exc)
+    else:
+        raise AssertionError("expected the key error")
+    assert len(calls) == 1
+
+
+def test_transcribe_model_picked_as_main_model(monkeypatch) -> None:
+    import pageflow.transcriber as T
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(T, "_post_json", _fake_post(calls, {
+        "gemini-transcribe-1": "raw",
+        "gemini-3.5-flash-lite": "Clean",
+    }))
+    cfg = AppConfig(gemini_api_key="k", gemini_model="gemini-transcribe-1")
+    assert T.transcribe_audio(b"RIFF", cfg).text == "Clean"
+    assert "/gemini-transcribe-1:" in calls[0][0]
+    cleanup_payload = calls[1][1]
+    assert cleanup_payload["contents"][0]["parts"][0]["text"] == "raw"
+    assert "never answer" in cleanup_payload["systemInstruction"]["parts"][0]["text"]
+
+
+def test_two_step_empty_transcript_skips_cleanup(monkeypatch) -> None:
+    import pageflow.transcriber as T
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(T, "_post_json", _fake_post(calls, {"gemini-transcribe-1": "  "}))
+    cfg = AppConfig(gemini_api_key="k", gemini_model="gemini-transcribe-1")
+    assert T.transcribe_audio(b"RIFF", cfg).text == ""
+    assert len(calls) == 1
+
+
+def test_legacy_vaniflow_data_migrates(tmp_path: Path, monkeypatch) -> None:
+    from pageflow.config import get_app_data_dir
+
+    old = tmp_path / "VaniFlow"
+    old.mkdir()
+    (old / "config.json").write_text('{"language_mode": "hinglish"}', encoding="utf-8")
+    monkeypatch.delenv("PAGEFLOW_DATA_DIR", raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    new = get_app_data_dir()
+    assert new == tmp_path / "PageFlow"
+    assert AppConfig.load(new / "config.json").language_mode == "hinglish"
+    assert (old / "config.json").exists()  # old copy kept
+
+
+def test_compute_stats() -> None:
+    from datetime import date
+
+    from pageflow.dashboard import compute_stats
+
+    def entry(text: str, day: str, secs: float) -> HistoryEntry:
+        return HistoryEntry(text=text, language_mode="english", provider="gemini", model="m",
+                            duration_sec=secs, timestamp=f"{day}T10:00:00")
+
+    entries = [
+        entry("one two three four", "2026-12-12", 2.0),
+        entry("five six", "2026-12-11", 1.0),
+        entry("seven", "2026-12-09", 3.0),  # gap on the 10th breaks the streak
+    ]
+    s = compute_stats(entries, today=date(2026, 12, 12))
+    assert s.total_words == 7
+    assert s.wpm == 70  # 7 words in 6 seconds
+    assert s.streak_days == 2
+    assert s.today_count == 1
+    assert s.week_words == [0, 0, 0, 1, 0, 2, 4]
+
+    # No dictation yet today: yesterday's streak still counts.
+    assert compute_stats(entries[1:], today=date(2026, 12, 12)).streak_days == 1
+    assert compute_stats([], today=date(2026, 12, 12)).wpm == 0
+
+
+def test_history_remove(tmp_path: Path) -> None:
+    store = HistoryStore(path=tmp_path / "h.json")
+    a = HistoryEntry(text="same", language_mode="english", provider="g", model="m", duration_sec=1)
+    b = HistoryEntry(text="same", language_mode="english", provider="g", model="m", duration_sec=1)
+    store.add(a)
+    store.add(b)
+    store.remove(a)
+    assert len(store.entries) == 1 and store.entries[0] is b
+
+
+def test_dashboard_builds_and_autosaves(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PAGEFLOW_DATA_DIR", str(tmp_path))
+    from PySide6.QtWidgets import QApplication
+
+    from pageflow.dashboard import DashboardWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(gemini_api_key="k", language_mode="auto")
+    saved: list[AppConfig] = []
+    win = DashboardWindow(cfg, HistoryStore(path=tmp_path / "h.json"))
+    win.config_updated.connect(saved.append)
+    win._on_language_changed("hinglish")
+    win._save_timer.stop()
+    win._save_settings()
+    assert saved and saved[-1].language_mode == "hinglish"
+    assert AppConfig.load(tmp_path / "config.json").language_mode == "hinglish"
+    win.sync_language_badge("english")
+    assert win.lang_cards["english"]._selected
+    win.close()
+    app.processEvents()
+
+
+def test_ctrl_win_hotkey_fires_and_masks_start_menu(monkeypatch) -> None:
+    import pageflow.hotkey as H
+
+    masks: list[int] = []
+    monkeypatch.setattr(H, "_send_menu_mask_key", lambda: masks.append(1))
+    mgr, events = _manager("ctrl+win")
+    assert mgr._press_token("ctrl") is False
+    assert mgr._press_token("win") is False  # modifiers are never swallowed
+    assert events == ["start"] and masks == [1]  # Start menu suppressed once
+    mgr._press_token("win")  # auto-repeat does not re-fire
+    mgr._release_token("win")
+    mgr._release_token("ctrl")
+    assert events == ["start", "stop"] and masks == [1]
+
+
+def test_theme_switch_rebuilds_and_saves(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PAGEFLOW_DATA_DIR", str(tmp_path))
+    from PySide6.QtWidgets import QApplication
+
+    import pageflow.dashboard as D
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(gemini_api_key="k", theme="dark")
+    win = D.DashboardWindow(cfg, HistoryStore(path=tmp_path / "h.json"))
+    assert D.IS_DARK and D.PANEL == D.PALETTES["dark"]["PANEL"]
+    win.sidebar.select(3, animate=False)
+    win.theme_seg.set_value("light")
+    win._on_theme_changed("light")
+    app.processEvents()
+    assert not D.IS_DARK and D.PANEL == D.PALETTES["light"]["PANEL"]
+    assert win.stack.currentIndex() == 3  # stays on the same page
+    assert AppConfig.load(tmp_path / "config.json").theme == "light"
+    win.chk_animated_bg.setChecked(False)
+    assert not win.panel._timer.isActive()
+    win.close()
+    D.apply_theme("dark")
+
+
+def test_autostart_command_and_source_mode(monkeypatch) -> None:
+    import sys
+
+    from pageflow import autostart
+
+    assert autostart.launch_command(r"C:\Apps\PageFlow\PageFlow.exe") == r'"C:\Apps\PageFlow\PageFlow.exe" --background'
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert not autostart.is_supported()
+    try:
+        autostart.set_enabled(True)
+    except OSError as exc:
+        assert "installed app" in str(exc)
+    else:
+        raise AssertionError("source checkout must not register itself")
+
+
+class _FakeLiveSocket:
+    """Stands in for the Live API socket: replies to setup and to activityEnd."""
+
+    def __init__(self, final: str | None = "Hello there.", fail: bool = False) -> None:
+        import json as _json
+
+        self._json = _json
+        self.sent: list[dict] = []
+        self.inbox: list[str] = []
+        self.final = final
+        self.fail = fail
+
+    def send(self, data: str) -> None:
+        msg = self._json.loads(data)
+        self.sent.append(msg)
+        if "setup" in msg:
+            self.inbox.append('{"setupComplete": {}}')
+        elif msg.get("realtimeInput", {}).get("activityEnd") is not None:
+            if self.fail:
+                raise ConnectionError("server busy")
+            self.inbox.append('{"serverContent": {"interimInputTranscription": {"text": "Um hello there"}}}')
+            if self.final is not None:
+                self.inbox.append(self._json.dumps({"serverContent": {"inputTranscription": {"text": self.final}}}))
+            self.inbox.append('{"serverContent": {"generationComplete": true}}')
+
+    def recv(self, timeout: float | None = None) -> str:
+        if self.inbox:
+            return self.inbox.pop(0)
+        raise TimeoutError
+
+    def close(self) -> None:
+        pass
+
+
+def _run_live(monkeypatch, sock: _FakeLiveSocket) -> str | None:
+    from pageflow import live as live_mod
+
+    monkeypatch.setattr(live_mod, "connect", lambda *a, **k: sock)
+    session = live_mod.LiveTranscriber(AppConfig(gemini_api_key="k"))
+    session.start()
+    session.feed(np.zeros(4000, dtype=np.float32))
+    return session.finish(timeout=2.0)
+
+
+def test_live_stream_returns_final_text(monkeypatch) -> None:
+    sock = _FakeLiveSocket()
+    assert _run_live(monkeypatch, sock) == "Hello there."
+    kinds = [next(iter(m)) for m in sock.sent]
+    assert kinds[0] == "setup"
+    assert sock.sent[0]["setup"]["inputAudioTranscription"]["mode"] == "SMART"
+    audio = [m for m in sock.sent if "audio" in m.get("realtimeInput", {})]
+    assert audio and audio[0]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
+
+
+def test_live_stream_uses_interim_when_no_final(monkeypatch) -> None:
+    assert _run_live(monkeypatch, _FakeLiveSocket(final=None)) == "Um hello there"
+
+
+def test_live_stream_failure_returns_none(monkeypatch) -> None:
+    assert _run_live(monkeypatch, _FakeLiveSocket(fail=True)) is None
+
+
+def test_live_text_cleanup_only_when_script_is_wrong() -> None:
+    from pageflow.transcriber import live_text_needs_cleanup
+
+    hinglish = AppConfig(language_mode="hinglish")
+    assert not live_text_needs_cleanup("kal meeting rakhte hain", hinglish)
+    assert live_text_needs_cleanup("कल मीटिंग रखते हैं", hinglish)
+    assert not live_text_needs_cleanup("कल मीटिंग", AppConfig(language_mode="hindi"))
+    assert live_text_needs_cleanup("kal meeting", AppConfig(language_mode="hindi"))
+    assert not live_text_needs_cleanup("Hello", AppConfig(language_mode="auto"))
+    assert live_text_needs_cleanup("Hello", AppConfig(language_mode="auto", custom_vocabulary="PageFlow"))
+
+
+def test_gemini_text_parts_join_without_extra_spaces() -> None:
+    split = {"candidates": [{"content": {"parts": [{"text": "Ya"}, {"text": "ar kal "}, {"text": " milte hain"}]}}]}
+    assert _extract_gemini_text(split) == "Yaar kal milte hain"
+    with_thought = {"candidates": [{"content": {"parts": [{"text": "thinking", "thought": True}, {"text": "Hello"}]}}]}
+    assert _extract_gemini_text(with_thought) == "Hello"
+
+
+def test_old_live_model_setting_is_upgraded(tmp_path: Path) -> None:
+    import json as _json
+
+    from pageflow.config import LIVE_MODEL
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(_json.dumps({"live_model": "gemini-transcribe-live-1"}), encoding="utf-8")
+    assert AppConfig.load(cfg_file).live_model == LIVE_MODEL
+
+
+def test_hinglish_prompt_keeps_english_words_in_english() -> None:
+    prompt = build_system_prompt("hinglish", source="transcript")
+    assert "transliterate" in prompt and "normal English spelling" in prompt
+
+
+def _worker(monkeypatch, mode: str, online_error: bool, model_installed: bool = True):
+    from pageflow import app as app_mod
+    from pageflow.transcriber import TranscriptionError, TranscriptionResult
+
+    def fake_online(wav, cfg):
+        if online_error:
+            raise TranscriptionError("Network error: no internet", retryable=True)
+        return TranscriptionResult("online text", "gemini", "m", cfg.language_mode)
+
+    monkeypatch.setattr(app_mod, "transcribe_audio", fake_online)
+    monkeypatch.setattr(app_mod.offline, "is_available", lambda cfg: model_installed)
+    monkeypatch.setattr(app_mod.offline, "transcribe_offline", lambda wav, cfg: ("offline text", "whisper-small (offline)"))
+    return app_mod.TranscribeWorker(b"wav", 1.0, AppConfig(offline_mode=mode, live_streaming=False))
+
+
+def test_offline_auto_used_only_when_online_fails(monkeypatch) -> None:
+    assert _worker(monkeypatch, "auto", online_error=False)._transcribe().text == "online text"
+    result = _worker(monkeypatch, "auto", online_error=True)._transcribe()
+    assert result.text == "offline text" and result.provider == "offline"
+
+
+def test_offline_always_skips_online_and_off_raises(monkeypatch) -> None:
+    import pytest
+
+    from pageflow.transcriber import TranscriptionError
+
+    assert _worker(monkeypatch, "always", online_error=False)._transcribe().text == "offline text"
+    with pytest.raises(TranscriptionError):
+        _worker(monkeypatch, "off", online_error=True)._transcribe()
+    with pytest.raises(TranscriptionError):
+        _worker(monkeypatch, "auto", online_error=True, model_installed=False)._transcribe()
+
+
+def test_offline_decode_options_and_cleanup() -> None:
+    from pageflow import offline
+
+    assert offline.decode_options("english") == ("en", None)
+    assert offline.decode_options("hinglish") == ("en", offline.HINGLISH_PROMPT)
+    assert offline.decode_options("hindi") == ("hi", offline.HINDI_PROMPT)
+    assert offline.decode_options("auto") == (None, None)
+    assert offline.clean_text("um, so uh  kal milte hain", remove_fillers=True) == "So kal milte hain"
+    assert offline.clean_text("um hello", remove_fillers=False) == "Um hello"
+
+
+def test_pop_sound_is_bundled_and_short() -> None:
+    from pageflow.sounds import POP_WAV, play_pop
+
+    with wave.open(str(POP_WAV)) as wf:
+        assert wf.getnframes() / wf.getframerate() < 0.4
+    play_pop()  # must never raise
+
+
+def test_quota_limit_pauses_online_and_goes_offline(monkeypatch) -> None:
+    from pageflow import app as app_mod
+    from pageflow.transcriber import TranscriptionError
+
+    monkeypatch.setattr(app_mod, "_online_paused_until", 0.0)
+    calls = {"online": 0}
+
+    def out_of_quota(wav, cfg):
+        calls["online"] += 1
+        raise TranscriptionError("limit", status=429, retryable=True, retry_after=3600.0)
+
+    monkeypatch.setattr(app_mod, "transcribe_audio", out_of_quota)
+    monkeypatch.setattr(app_mod.offline, "is_available", lambda cfg: True)
+    monkeypatch.setattr(app_mod.offline, "transcribe_offline", lambda wav, cfg: ("offline text", "whisper-small (offline)"))
+    cfg = AppConfig(offline_mode="auto", live_streaming=False)
+
+    worker = app_mod.TranscribeWorker(b"wav", 1.0, cfg)
+    notices: list[str] = []
+    worker.notice.connect(notices.append)
+    assert worker._transcribe().text == "offline text"
+    assert notices and app_mod.online_paused()
+
+    # While paused, Gemini is not called at all.
+    assert app_mod.TranscribeWorker(b"wav", 1.0, cfg)._transcribe().text == "offline text"
+    assert calls["online"] == 1
+
+    # Once the pause ends, Gemini is tried again.
+    monkeypatch.setattr(app_mod, "_online_paused_until", 0.0)
+    app_mod.TranscribeWorker(b"wav", 1.0, cfg)._transcribe()
+    assert calls["online"] == 2
+
+
+def test_network_error_does_not_pause_online(monkeypatch) -> None:
+    from pageflow import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_online_paused_until", 0.0)
+    assert _worker(monkeypatch, "auto", online_error=True)._transcribe().text == "offline text"
+    assert not app_mod.online_paused()
+
+
+def test_quota_retry_after_parsing() -> None:
+    from pageflow.transcriber import quota_retry_after
+
+    per_minute = {"error": {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "41s"}]}}
+    assert quota_retry_after(per_minute) == 41.0
+    daily = {"error": {"details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+         "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "20s"},
+    ]}}
+    assert quota_retry_after(daily) == 3600.0
+    assert quota_retry_after({"error": {}}) is None
+
+
+def test_smooth_scroll_glides_to_target() -> None:
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from pageflow.dashboard import SmoothScrollArea
+
+    app = QApplication.instance() or QApplication([])
+    area = SmoothScrollArea()
+    inner = QWidget()
+    inner.setMinimumHeight(3000)
+    area.setWidget(inner)
+    area.resize(400, 300)
+    area.show()
+    app.processEvents()
+    bar = area.verticalScrollBar()
+    assert bar.maximum() > 1000
+
+    def notch(dy: int) -> None:
+        ev = QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, dy),
+                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                         Qt.ScrollPhase.NoScrollPhase, False)
+        area.wheelEvent(ev)
+
+    notch(-120)
+    notch(-120)  # second notch stacks onto the moving target
+    assert area._target == 2 * SmoothScrollArea.STEP_PX
+    assert bar.value() < area._target  # still gliding, not jumped
+    area._anim.setCurrentTime(SmoothScrollArea.DURATION_MS)
+    app.processEvents()
+    assert bar.value() == 2 * SmoothScrollArea.STEP_PX
+
+    notch(120 * 50)  # far past the top clamps to 0
+    assert area._target == 0
+    area.close()
