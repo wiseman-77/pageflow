@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import time
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .audio import AudioRecorder
 from .config import AppConfig, HistoryEntry, HistoryStore, LanguageMode
-from . import actions, composio, reminders
+from . import actions, appstyle, calldetect, composio, reminders, snippets
 from .ask_popup import AnswerPopup
 from .dashboard import DashboardWindow
 from .floating_pill import FloatingPill
@@ -255,6 +256,26 @@ def plan_app_tasks(tasks: list[dict], config: AppConfig, reply: AssistantReply) 
         reply.text = "Done"
 
 
+class AppPlanWorker(QThread):
+    """Plans one app task (from a button rather than the voice) off the UI thread."""
+
+    planned = Signal(object)  # AssistantReply
+    failed = Signal(str)
+
+    def __init__(self, app: str, task: str, config: AppConfig) -> None:
+        super().__init__()
+        self.app, self.task, self.config = app, task, config
+
+    def run(self) -> None:
+        reply = AssistantReply(kind="action", text="Done", question=self.task.split("\n", 1)[0][:80])
+        try:
+            plan_app_tasks([{"app": self.app, "task": self.task}], self.config, reply)
+        except Exception as exc:
+            self.failed.emit(str(exc) or "Could not prepare this.")
+            return
+        self.planned.emit(reply)
+
+
 class AppTaskWorker(QThread):
     """Runs approved app actions off the UI thread."""
 
@@ -345,6 +366,7 @@ class PageFlowController(QObject):
         # "dictation", "command" or "ask" for the recording in progress.
         self._mode = "dictation"
         self._recording_started = 0.0
+        self._dictation_style = ""  # "", "formal", "casual" or "code" for the dictation in progress
 
         self.pill = FloatingPill()
         self.dashboard = DashboardWindow(self.config, self.history)
@@ -367,6 +389,15 @@ class PageFlowController(QObject):
         self.answer_popup.copy_requested.connect(self._copy_answer)
         self.answer_popup.approve_requested.connect(self._run_approved)
         self.answer_popup.connect_requested.connect(self._connect_app)
+        self.answer_popup.offer_accepted.connect(self._take_call_notes)
+        # Notice calls starting (Zoom, Teams, Meet ...) and offer to take notes.
+        self._offered_call = ""  # the call already offered, so it is asked about once
+        self._auto_call = ""  # the call PageFlow is taking notes for (stops when it ends)
+        self._call_quiet = 0
+        self._call_timer = QTimer(self)
+        self._call_timer.setInterval(5000)
+        self._call_timer.timeout.connect(self._check_call)
+        self._call_timer.start()
         self._connect_wait: tuple[str, int] = ("", 0)
         self._connect_timer = QTimer(self)
         self._connect_timer.setInterval(5000)
@@ -389,6 +420,7 @@ class PageFlowController(QObject):
         self.dashboard.config_updated.connect(self._on_config_updated)
         self.dashboard.test_dictation_requested.connect(self.toggle_recording)
         self.dashboard.check_updates_requested.connect(lambda: self.check_for_updates(manual=True))
+        self.dashboard.app_task_requested.connect(self._plan_app_task)
 
         self._setup_tray()
         self._apply_ui_meta()
@@ -494,7 +526,8 @@ class PageFlowController(QObject):
         self._install_update_when_idle()
 
     def _busy(self) -> bool:
-        return self.recorder.is_recording or bool(self._workers)
+        # A meeting recording counts too: the installer closes PageFlow, which would cut the call short.
+        return self.recorder.is_recording or bool(self._workers) or self.dashboard.meeting_recording
 
     def _install_update_when_idle(self) -> None:
         """Never interrupt a dictation: wait until nothing is recording or transcribing."""
@@ -640,6 +673,13 @@ class PageFlowController(QObject):
             self.open_dashboard()
             return
         self._mode = mode
+        # The app in front decides the writing style (casual in WhatsApp, code in VS Code ...).
+        self._dictation_style = ""
+        if mode == "dictation" and self.config.app_styles:
+            try:
+                self._dictation_style = appstyle.style_for(self.config.app_styles, *appstyle.foreground_app())
+            except Exception:
+                self._dictation_style = ""
         live = None
         if (
             mode == "dictation"
@@ -702,10 +742,22 @@ class PageFlowController(QObject):
             self._workers.add(command)
             command.start()
             return
-        worker = TranscribeWorker(wav_bytes, duration, self.config, live)
+        config = self.config
+        if self._dictation_style:
+            config = dataclasses.replace(config, style_rule=appstyle.STYLE_RULES[self._dictation_style])
+        worker = TranscribeWorker(wav_bytes, duration, config, live)
         worker.succeeded.connect(self._on_transcription_success)
         worker.notice.connect(self._show_notice)
         worker.failed.connect(self._on_transcription_error)
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _plan_app_task(self, app: str, task: str) -> None:
+        """An app task from the dashboard (send meeting notes ...): plan it, then ask for approval."""
+        worker = AppPlanWorker(app, task, self.config)
+        worker.planned.connect(lambda reply: self._on_command_success(reply, 0.0, False, None))
+        worker.failed.connect(lambda msg: self.answer_popup.show_answer("Something went wrong", msg, self.pill.geometry()))
         worker.finished.connect(lambda w=worker: self._release_worker(w))
         self._workers.add(worker)
         worker.start()
@@ -719,6 +771,44 @@ class PageFlowController(QObject):
         worker.finished.connect(lambda w=worker: self._release_worker(w))
         self._workers.add(worker)
         worker.start()
+
+    def _check_call(self) -> None:
+        if not self.config.detect_calls:
+            return
+        app = calldetect.detect_call()
+        if self.dashboard.meeting_recording:
+            if self._auto_call:
+                self._call_quiet = 0 if app else self._call_quiet + 1
+                if self._call_quiet >= 4:  # about 20 s without the call: it ended
+                    name, self._auto_call = self._auto_call, ""
+                    self.dashboard.stop_call_notes()
+                    self._show_notice(f"Your {name} call ended. The summary will be on the Summarize page.")
+            return
+        self._auto_call = ""
+        if not app:
+            self._offered_call = ""
+            return
+        if app == self._offered_call:
+            return
+        self._offered_call = app
+        self.answer_popup.show_offer(
+            f"{app} call started",
+            "Want PageFlow to take notes? It records the call on this PC and writes a summary when it ends. "
+            "Let the others know you are recording.",
+            "Take notes",
+            app,
+            self.pill.geometry(),
+            timeout_ms=45000,
+        )
+
+    def _take_call_notes(self, app: object) -> None:
+        name = str(app)
+        if self.dashboard.start_call_notes(name):
+            self._auto_call, self._call_quiet = name, 0
+            self.pill.show_info("Taking notes", duration_ms=2500)
+            self._show_notice(f"Taking notes for your {name} call. Open Summarize to see the live transcript.")
+        else:
+            self._show_notice("Could not start recording. Open the Summarize page to check the audio settings.")
 
     def _connect_app(self, app: str) -> None:
         """Open the app's sign-in page, then watch until Composio shows it connected."""
@@ -780,6 +870,11 @@ class PageFlowController(QObject):
     def _on_transcription_success(self, text: str, duration: float) -> None:
         cleaned, restarted = apply_restart(text.strip())
         cleaned = tidy_maths(cleaned)
+        expanded = snippets.expand(cleaned, self.config.snippets) if cleaned else None
+        if expanded is not None:
+            cleaned = expanded
+        else:
+            cleaned = appstyle.finish(cleaned, getattr(self, "_dictation_style", ""))
         if not cleaned:
             self.pill.set_state("idle")
             if restarted:

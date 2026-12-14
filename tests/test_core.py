@@ -1228,3 +1228,129 @@ def test_app_logos_bundled_and_render() -> None:
         assert data, slug
         pix = app_logo_pixmap(data, 24, 2.0)
         assert pix is not None and not pix.toImage().isNull(), slug
+
+
+def test_shortcut_presets_are_valid_and_unique() -> None:
+    from pageflow.config import ASK_HOTKEY_PRESETS, COMMAND_HOTKEY_PRESETS, HOTKEY_PRESETS
+    from pageflow.hotkey import _VK_TOKENS
+
+    known = set(_VK_TOKENS.values()) | set("abcdefghijklmnopqrstuvwxyz0123456789")
+    for presets in (HOTKEY_PRESETS, COMMAND_HOTKEY_PRESETS, ASK_HOTKEY_PRESETS):
+        assert len(presets) == len(set(presets))
+        for p in presets:
+            assert all(k in known for k in p.split("+") if k), p
+    assert len(COMMAND_HOTKEY_PRESETS) >= 10 and len(ASK_HOTKEY_PRESETS) >= 10
+
+
+def test_call_detection_rules() -> None:
+    from pageflow.calldetect import call_app
+
+    assert call_app(["Zoom.exe"], []) == "Zoom"
+    assert call_app(["MSTeams_8wekyb3d8bbwe"], []) == "Microsoft Teams"
+    assert call_app(["5319275A.WhatsAppDesktop_cv1g1gvanyjgm"], []) == "WhatsApp"
+    assert call_app(["brave.exe"], ["Inbox - Gmail", "Meet - abc-defg-hij"]) == "Google Meet"
+    assert call_app(["brave.exe"], ["YouTube - Brave"]) == ""  # browser mic without a call window
+    assert call_app(["PageFlow.exe"], ["Meet - x"]) == ""
+    assert call_app([], ["Zoom Meeting"]) == ""  # nobody using the mic
+
+
+def test_meeting_corpus_and_sources(tmp_path, monkeypatch) -> None:
+    import numpy as np
+
+    from pageflow import meetings
+
+    a = meetings.Meeting(id="a", started=1_700_000_000, title="Pricing", summary="We chose 499.", transcript="x" * 50)
+    b = meetings.Meeting(id="b", started=1_700_100_000, title="Hiring", summary="Hire Neha.", notes="ask about notice")
+    empty = meetings.Meeting(id="c", started=1_700_200_000)
+    text, used = meetings.corpus([b, empty, a], 10_000)
+    assert used == [b, a] and "[1] Hiring" in text and "[2] Pricing" in text and "ask about notice" in text
+    text, used = meetings.corpus([b, a], 650)
+    assert used == [b]
+    assert meetings.split_sources("We chose 499 (Pricing).\nSOURCES: 2, 2, 1") == ("We chose 499 (Pricing).", [2, 1])
+    assert meetings.split_sources("Not found.") == ("Not found.", [])
+    wav = meetings.samples_to_wav(np.zeros(1600, dtype=np.float32))
+    assert wav[:4] == b"RIFF" and len(wav) == 44 + 3200
+
+
+def test_meeting_context_includes_notes() -> None:
+    from pageflow.filetranscribe import meeting_context
+
+    assert meeting_context() == ""
+    ctx = meeting_context("Neha, Rahul", "Budget is 5 lakh")
+    assert "Neha, Rahul" in ctx and "Budget is 5 lakh" in ctx
+
+
+def test_composio_argument_types_fixed() -> None:
+    from pageflow import composio
+
+    schema = {
+        "properties": {
+            "recipient_email": {"type": "string", "description": "To"},
+            "extra_recipients": {"type": "array", "items": {"type": "string"}},
+            "cc": {"type": "array", "items": {"type": "string"}},
+            "is_html": {"type": "boolean"},
+            "attachment": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+        }
+    }
+    fixed = composio.coerce_arguments(
+        {"recipient_email": ["a@x.com", "b@x.com"], "cc": "c@x.com, d@x.com", "is_html": "false"}, schema
+    )
+    assert fixed == {
+        "recipient_email": "a@x.com",
+        "extra_recipients": ["b@x.com"],
+        "cc": ["c@x.com", "d@x.com"],
+        "is_html": False,
+    }
+    text = composio.compact_schema(schema)
+    assert "recipient_email (string): To" in text and "extra_recipients (array of string)" in text
+    assert "attachment (object)" in text
+
+
+def test_snippets_expand_only_whole_phrase() -> None:
+    from pageflow import snippets
+
+    items = [{"triggers": ["my address", "home address"], "text": "12 MG Road\nPune 411001"}, {"bad": 1}]
+    assert snippets.expand("My address.", items) == "12 MG Road\nPune 411001"
+    assert snippets.expand("Insert my home address", items) == "12 MG Road\nPune 411001"
+    assert snippets.expand("Send it to my address tomorrow.", items) is None
+    assert snippets.expand("", items) is None
+    assert snippets.clean(items) == [items[0]]
+
+
+def test_style_per_app() -> None:
+    from pageflow import appstyle
+
+    rules = [{"app": "WhatsApp", "style": "casual"}, {"app": "VS Code", "style": "code"},
+             {"app": "Gmail", "style": "formal"}, {"app": "x", "style": "weird"}]
+    assert appstyle.style_for(rules, "whatsapp.root.exe", "whatsapp") == "casual"
+    assert appstyle.style_for(rules, "code.exe", "main.py - project") == "code"
+    assert appstyle.style_for(rules, "chrome.exe", "inbox (3) - me@x.com - gmail") == "formal"
+    assert appstyle.style_for(rules, "notepad.exe", "untitled") == ""
+    assert appstyle.finish("see you at 5.", "casual") == "see you at 5"
+    assert appstyle.finish("Wait...", "casual") == "Wait..."
+    assert appstyle.finish("Dear Sir.", "formal") == "Dear Sir."
+
+
+def test_style_rule_reaches_prompt() -> None:
+    from pageflow.transcriber import build_system_prompt
+
+    assert "chat app" in build_system_prompt("english", style_rule="Style: the text goes into a chat app.")
+    assert "Style:" not in build_system_prompt("english")
+
+
+def test_calendar_event_picking() -> None:
+    from datetime import datetime, timezone
+
+    from pageflow import composio
+
+    now = datetime(2026, 12, 14, 10, 5, tzinfo=timezone.utc)
+    items = [
+        {"summary": "All day", "start": {"date": "2026-12-14"}, "end": {"date": "2026-12-15"}},
+        {"summary": "Standup", "start": {"dateTime": "2026-12-14T10:00:00Z"}, "end": {"dateTime": "2026-12-14T10:30:00Z"},
+         "attendees": [{"email": "me@x.com", "self": True}, {"email": "neha.k@x.com"},
+                       {"email": "rahul@x.com", "displayName": "Rahul"}, {"email": "room@x.com", "resource": True}]},
+        {"summary": "Later", "start": {"dateTime": "2026-12-14T12:00:00Z"}, "end": {"dateTime": "2026-12-14T13:00:00Z"}},
+    ]
+    ev = composio.pick_event(items, now)
+    assert ev == {"title": "Standup", "people": ["Neha K", "Rahul"], "emails": ["neha.k@x.com", "rahul@x.com"]}
+    assert composio.pick_event(items[2:], now) is None

@@ -27,7 +27,7 @@ REPO = "wiseman-77/pageflow"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 SETUP_ASSET = "PageFlow-Setup.exe"
 CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000  # every 6 hours while running
-FIRST_CHECK_DELAY_MS = 90 * 1000  # let startup finish first
+FIRST_CHECK_DELAY_MS = 30 * 1000  # let startup finish first
 UPDATED_FLAG = "--updated"
 _USER_AGENT = "PageFlow-Updater"
 

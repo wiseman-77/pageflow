@@ -22,6 +22,7 @@ class AnswerPopup(QWidget):
     copy_requested = Signal(str)
     approve_requested = Signal(object)  # the app actions the user approved
     connect_requested = Signal(str)  # an app to connect
+    offer_accepted = Signal(object)  # the payload of an offer the user accepted
 
     def __init__(self) -> None:
         super().__init__(
@@ -160,16 +161,32 @@ class AnswerPopup(QWidget):
             b.setVisible(not approval)
         for b in (self.cancel_btn, self.approve_btn):
             b.setVisible(approval)
+        self.cancel_btn.setText("Cancel")
         if not approval:
             self._pending = None
 
     def _on_approve(self) -> None:
         pending, self._pending = self._pending, None
         self.hide()
-        if isinstance(pending, str):
+        if isinstance(pending, tuple) and pending and pending[0] == "offer":
+            self.offer_accepted.emit(pending[1])
+        elif isinstance(pending, str):
             self.connect_requested.emit(pending)
         elif pending:
             self.approve_requested.emit(pending)
+
+    def show_offer(self, title: str, text: str, button: str, payload: object, near: QRect, timeout_ms: int = 0) -> None:
+        """A question with one action button (and Not now). Hides itself after timeout_ms if unanswered."""
+        self.show_answer(title, text, near)
+        self._set_mode(approval=True)
+        self.approve_btn.setText(button)
+        self.approve_btn.setToolTip("")
+        self.cancel_btn.setText("Not now")
+        token = ("offer", payload)
+        self._pending = token
+        self.adjustSize()
+        if timeout_ms:
+            QTimer.singleShot(timeout_ms, lambda: self._pending is token and self.hide())
 
     def show_connect(self, question: str, details: str, app: str, name: str, near: QRect) -> None:
         self.show_answer(question, details, near)

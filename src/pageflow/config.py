@@ -59,7 +59,14 @@ COMMAND_HOTKEY_PRESETS = [
     "ctrl+win+alt",
     "ctrl+alt+space",
     "alt+shift+space",
+    "ctrl+shift+alt",
+    "ctrl+alt+c",
+    "alt+shift+c",
+    "ctrl+shift+e",
+    "right_alt+space",
+    "f8",
     "f10",
+    "f12",
     "",
 ]
 
@@ -69,7 +76,14 @@ ASK_HOTKEY_PRESETS = [
     "",
     "ctrl+win+shift",
     "alt+shift+q",
+    "ctrl+alt+a",
+    "alt+shift+a",
+    "ctrl+shift+q",
+    "ctrl+alt+shift+space",
+    "right_alt+shift",
+    "f8",
     "f11",
+    "f12",
 ]
 
 
@@ -128,6 +142,15 @@ class AppConfig:
     meeting_mic: bool = True  # Summarize page: record your microphone
     meeting_speakers: bool = True  # ...and what plays through the speakers (the other people)
     meeting_speaker_device: str = ""  # output device for call audio; "" = Windows default
+    detect_calls: bool = True  # offer to take notes when a call app starts using the microphone
+    # Snippets page: [{"triggers": ["my address"], "text": "..."}]
+    snippets: list = field(default_factory=list)
+    # Language & style page: [{"app": "WhatsApp", "style": "casual"}]
+    app_styles: list = field(
+        default_factory=lambda: [{"app": "WhatsApp", "style": "casual"}, {"app": "VS Code", "style": "code"}]
+    )
+    # Set only on the copy of the config a dictation uses (the style of the app in front).
+    style_rule: str = ""
     ask_hotkey: str = ""  # "" = same as the command shortcut
     # WhatsApp numbers for "message <name> on WhatsApp", one "Name: number" per line.
     whatsapp_contacts: str = ""

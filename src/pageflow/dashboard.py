@@ -1,4 +1,4 @@
-"""PageFlow dashboard: home, history, language & style, and settings.
+﻿"""PageFlow dashboard: home, history, language & style, and settings.
 
 A dark, minimal window with a sidebar. Settings save automatically; pages fade
 in, stats count up, and list rows reveal their actions on hover.
@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QFileDialog,
     QMessageBox,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -71,7 +72,7 @@ from PySide6.QtWidgets import (
 from .audio import list_input_devices
 from . import __version__, autostart, offline, updater
 from .learning import learned_terms, merge_vocabulary
-from . import composio, filetranscribe, meetings, providers
+from . import appstyle, composio, filetranscribe, meetings, providers, snippets
 from .config import (
     ASK_HOTKEY_PRESETS,
     COMMAND_HOTKEY_PRESETS,
@@ -84,9 +85,11 @@ from .config import (
     LanguageMode,
     ProviderType,
 )
-from .transcriber import fetch_available_models, test_api_connection
+from .transcriber import ask_model, fetch_available_models, test_api_connection, transcribe_audio
+from .audio import speech_seconds
 from .ui_icons import (
     APPS_SVG,
+    SNIPPET_SVG,
     app_logo_pixmap,
     ASK_SVG,
     BRAND_BLUE,
@@ -1130,6 +1133,182 @@ class NavButton(QPushButton):
         )
 
 
+class SnippetRow(QWidget):
+    """Phrases to say on the left, the text to type on the right, delete at the end."""
+
+    changed = Signal()
+    removed = Signal(object)
+
+    def __init__(self, triggers: list[str] | None = None, text: str = "") -> None:
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(10)
+        self.chips = KeywordChips()
+        self.chips.edit.setPlaceholderText("Add phrase")
+        self.chips.set_words(triggers or [])
+        self.chips.changed.connect(self.changed)
+        h.addWidget(self.chips, 4, Qt.AlignmentFlag.AlignTop)
+        arrow = QLabel("\u2192")
+        arrow.setStyleSheet(f"color: {FAINT}; font-size: 16px; background: transparent; padding-top: 8px;")
+        h.addWidget(arrow, 0, Qt.AlignmentFlag.AlignTop)
+        self.text = QPlainTextEdit(text)
+        self.text.setPlaceholderText("The text to type. It can have several lines.")
+        self.text.setFixedHeight(76)
+        self.text.setStyleSheet("QPlainTextEdit { border-radius: 12px; padding: 6px 8px; }")
+        self.text.textChanged.connect(self.changed)
+        h.addWidget(self.text, 6)
+        delete = QPushButton()
+        _cls(delete, "Icon")
+        delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        delete.setIcon(svg_to_icon(TRASH_SVG, size=32, color=MUTED))
+        delete.setIconSize(QSize(16, 16))
+        delete.setToolTip("Delete this snippet")
+        delete.clicked.connect(lambda: self.removed.emit(self))
+        h.addWidget(delete, 0, Qt.AlignmentFlag.AlignTop)
+
+    def item(self) -> dict | None:
+        words, text = self.chips.words(), self.text.toPlainText().strip("\n")
+        return {"triggers": words, "text": text} if words and text.strip() else None
+
+
+class SnippetList(QWidget):
+    """Editable snippets, saved as [{"triggers": [...], "text": "..."}]."""
+
+    changed = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._rows: list[SnippetRow] = []
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(12)
+        self._rows_lay = QVBoxLayout()
+        self._rows_lay.setSpacing(12)
+        v.addLayout(self._rows_lay)
+        self.add_row()
+        add = QPushButton("+  Add snippet")
+        _cls(add, "Ghost")
+        add.setCursor(Qt.CursorShape.PointingHandCursor)
+        add.clicked.connect(lambda: self.add_row(focus=True))
+        v.addWidget(add, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def items(self) -> list[dict]:
+        return [i for i in (r.item() for r in self._rows) if i]
+
+    def set_items(self, items: object) -> None:
+        for row in list(self._rows):
+            self._drop(row)
+        for item in snippets.clean(items):
+            self.add_row(item["triggers"], item["text"])
+        if not self._rows:
+            self.add_row()
+
+    def add_row(self, triggers: list[str] | None = None, text: str = "", focus: bool = False) -> None:
+        row = SnippetRow(triggers, text)
+        row.changed.connect(self.changed)
+        row.removed.connect(self._remove)
+        self._rows.append(row)
+        self._rows_lay.addWidget(row)
+        if focus:
+            row.chips.edit.setFocus()
+
+    def _drop(self, row: SnippetRow) -> None:
+        self._rows.remove(row)
+        row.setParent(None)
+        row.deleteLater()
+
+    def _remove(self, row: SnippetRow) -> None:
+        self._drop(row)
+        if not self._rows:
+            self.add_row()
+        self.changed.emit()
+
+
+class AppStyleRow(QWidget):
+    """An app (pick one or type a name) and the style to write in there."""
+
+    changed = Signal()
+    removed = Signal(object)
+
+    def __init__(self, app: str = "", style: str = "casual") -> None:
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(10)
+        self.app = QComboBox()
+        self.app.setEditable(True)
+        self.app.addItems(list(appstyle.KNOWN_APPS))
+        self.app.setCurrentText(app)
+        self.app.lineEdit().setPlaceholderText("App name")
+        self.app.currentTextChanged.connect(self.changed)
+        h.addWidget(self.app, 5)
+        arrow = QLabel("\u2192")
+        arrow.setStyleSheet(f"color: {FAINT}; font-size: 16px; background: transparent;")
+        h.addWidget(arrow)
+        self.style_combo = QComboBox()
+        for key, name in appstyle.STYLES.items():
+            self.style_combo.addItem(f"{name}  \u00b7  {appstyle.STYLE_HINTS[key]}", key)
+        self.style_combo.setCurrentIndex(max(0, self.style_combo.findData(style)))
+        self.style_combo.currentIndexChanged.connect(self.changed)
+        h.addWidget(self.style_combo, 6)
+        delete = QPushButton()
+        _cls(delete, "Icon")
+        delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        delete.setIcon(svg_to_icon(TRASH_SVG, size=32, color=MUTED))
+        delete.setIconSize(QSize(16, 16))
+        delete.setToolTip("Remove this app")
+        delete.clicked.connect(lambda: self.removed.emit(self))
+        h.addWidget(delete)
+
+    def item(self) -> dict | None:
+        app = self.app.currentText().strip()
+        return {"app": app, "style": self.style_combo.currentData()} if app else None
+
+
+class AppStyleList(QWidget):
+    changed = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._rows: list[AppStyleRow] = []
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+        self._rows_lay = QVBoxLayout()
+        self._rows_lay.setSpacing(10)
+        v.addLayout(self._rows_lay)
+        add = QPushButton("+  Add app")
+        _cls(add, "Ghost")
+        add.setCursor(Qt.CursorShape.PointingHandCursor)
+        add.clicked.connect(lambda: self.add_row("", "casual"))
+        v.addWidget(add, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def items(self) -> list[dict]:
+        return [i for i in (r.item() for r in self._rows) if i]
+
+    def set_items(self, items: object) -> None:
+        for row in list(self._rows):
+            self._rows.remove(row)
+            row.setParent(None)
+            row.deleteLater()
+        for item in appstyle.clean(items):
+            self.add_row(item["app"], item["style"])
+
+    def add_row(self, app: str, style: str) -> None:
+        row = AppStyleRow(app, style)
+        row.changed.connect(self.changed)
+        row.removed.connect(self._remove)
+        self._rows.append(row)
+        self._rows_lay.addWidget(row)
+
+    def _remove(self, row: AppStyleRow) -> None:
+        self._rows.remove(row)
+        row.setParent(None)
+        row.deleteLater()
+        self.changed.emit()
+
+
 class Sidebar(QWidget):
     page_selected = Signal(int)
     theme_toggle_requested = Signal()
@@ -1177,6 +1356,7 @@ class Sidebar(QWidget):
             [
                 ("Home", HOME_SVG),
                 ("Language && style", STYLE_SVG),
+                ("Snippets", SNIPPET_SVG),
                 ("Commands", COMMAND_SVG),
                 ("Ask && Control", ASK_SVG),
                 ("Apps", APPS_SVG),
@@ -1460,6 +1640,9 @@ class FileTranscribeWorker(QThread):
             self.failed.emit(str(exc))
 
 
+LIVE_CHUNK_MS = 15000  # how often a chunk of the call goes to the live transcript
+
+
 class MeetingSummaryWorker(QThread):
     progress = Signal(str, str)  # meeting id, message
     done = Signal(object)  # Meeting
@@ -1474,7 +1657,7 @@ class MeetingSummaryWorker(QThread):
     def run(self) -> None:
         m = self.meeting
         progress = lambda msg: self.progress.emit(m.id, msg)  # noqa: E731
-        context = filetranscribe.meeting_context(m.participants)
+        context = filetranscribe.meeting_context(m.participants, m.notes)
         if self.relabel:
             try:
                 result = filetranscribe.relabel_meeting(m.transcript, self.config, progress, context)
@@ -1712,6 +1895,7 @@ class DashboardWindow(QMainWindow):
     config_updated = Signal(object)
     test_dictation_requested = Signal()
     check_updates_requested = Signal()
+    app_task_requested = Signal(str, str)  # app, task: run through the connected apps (with approval)
 
     def __init__(self, config: AppConfig, history: HistoryStore) -> None:
         super().__init__()
@@ -1731,6 +1915,14 @@ class DashboardWindow(QMainWindow):
         self._meeting_timer = QTimer(self)
         self._meeting_timer.setInterval(200)
         self._meeting_timer.timeout.connect(self._tick_meeting)
+        # Live transcript: a chunk of the call every few seconds.
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(LIVE_CHUNK_MS)
+        self._live_timer.timeout.connect(self._live_tick)
+        self._live_job: QThread | None = None
+        self._live_text = ""
+        self._meeting_jobs: set = set()
+        self._call_app = ""  # set when the recording was started for a call PageFlow noticed
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(450)
@@ -1776,6 +1968,7 @@ class DashboardWindow(QMainWindow):
 
         self.stack.addWidget(self._scroll_page(self._build_home()))
         self.stack.addWidget(self._scroll_page(self._build_style()))
+        self.stack.addWidget(self._scroll_page(self._build_snippets()))
         self.stack.addWidget(self._scroll_page(self._build_commands()))
         self.stack.addWidget(self._scroll_page(self._build_ask()))
         self.stack.addWidget(self._scroll_page(self._build_apps()))
@@ -1802,8 +1995,9 @@ class DashboardWindow(QMainWindow):
         scroll.setWidget(holder)
         return scroll
 
-    APPS_PAGE = 4  # sidebar and stack index of the Apps page
-    HISTORY_PAGE = 7  # sidebar and stack index of the History page
+    SNIPPETS_PAGE = 2  # sidebar and stack index of the Snippets page
+    APPS_PAGE = 5  # sidebar and stack index of the Apps page
+    HISTORY_PAGE = 8  # sidebar and stack index of the History page
 
     def _show_page(self, index: int) -> None:
         if self.stack.currentIndex() == index:
@@ -2078,8 +2272,57 @@ class DashboardWindow(QMainWindow):
         for chk in (self.chk_fillers, self.chk_punct):
             chk.toggled.connect(self._schedule_save)
         self.vocab_input.textChanged.connect(self._schedule_save)
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("STYLE PER APP", "Eyebrow"))
+        lay.addWidget(_label(
+            "PageFlow checks which app you are typing in and writes to suit it. Other apps keep the normal style.",
+            "Muted", wrap=True,
+        ))
+        card = QFrame()
+        _cls(card, "Card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(20, 18, 20, 18)
+        self.app_style_list = AppStyleList()
+        self.app_style_list.changed.connect(self._schedule_save)
+        cv.addWidget(self.app_style_list)
+        lay.addWidget(card)
         lay.addStretch()
         return page
+
+    # ----- snippets ----------------------------------------------------------
+
+    def _build_snippets(self) -> QWidget:
+        page, lay = self._page(
+            "Snippets",
+            "Say a short phrase and PageFlow types the saved text: your address, links, sign-offs, replies you send often.",
+        )
+        head = QHBoxLayout()
+        head.setContentsMargins(4, 0, 52, 0)
+        head.setSpacing(10)
+        head.addWidget(_label("WHEN YOU SAY", "Eyebrow"), 4)
+        head.addSpacing(26)
+        head.addWidget(_label("PAGEFLOW TYPES", "Eyebrow"), 6)
+        lay.addLayout(head)
+        card = QFrame()
+        _cls(card, "Card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(20, 18, 20, 18)
+        self.snippet_list = SnippetList()
+        self.snippet_list.changed.connect(self._schedule_save)
+        cv.addWidget(self.snippet_list)
+        lay.addWidget(card)
+        lay.addSpacing(10)
+        lay.addWidget(_label("HOW TO USE", "Eyebrow"))
+        lay.addLayout(self._example_grid(self.SNIPPET_EXAMPLES))
+        lay.addStretch()
+        return page
+
+    SNIPPET_EXAMPLES = [
+        ("Say it on its own", ["my address", "my email"]),
+        ("Or ask for it", ["insert my address", "paste my zoom link"]),
+        ("Use it anywhere", ["Hold the dictation shortcut, say the phrase, let go"]),
+    ]
 
     # ----- commands --------------------------------------------------------
 
@@ -2180,7 +2423,7 @@ class DashboardWindow(QMainWindow):
         for preset in COMMAND_HOTKEY_PRESETS:
             label = " + ".join(_hotkey_parts(preset)) if preset else "Off"
             self.command_combo.addItem(label, preset)
-        self.command_combo.currentIndexChanged.connect(self._schedule_save)
+        self.command_combo.currentIndexChanged.connect(lambda _i: self._on_shortcut_picked(self.command_combo))
         self._add_setting_row(sc, "Command shortcut", "", self.command_combo)
         lay.addWidget(sc)
         lay.addSpacing(10)
@@ -2189,6 +2432,30 @@ class DashboardWindow(QMainWindow):
         lay.addLayout(self._example_grid(self.COMMAND_EXAMPLES))
         lay.addStretch()
         return page
+
+    def _on_shortcut_picked(self, combo: QComboBox) -> None:
+        """Save a new shortcut, unless another feature already uses exactly the same keys."""
+        if getattr(self, "_loading", False):
+            return
+        others = {
+            "dictation": (getattr(self, "hotkey_combo", None), self.config.hotkey),
+            "commands": (getattr(self, "command_combo", None), self.config.command_hotkey),
+            "Ask": (getattr(self, "ask_combo", None), self.config.ask_hotkey),
+        }
+        picked = str(combo.currentData() or "")
+        keys = set(picked.split("+")) if picked else set()
+        for name, (other, saved) in others.items():
+            if other is combo or other is None or not keys:
+                continue
+            current = str(other.currentData() or "")
+            if current and set(current.split("+")) == keys:
+                previous = next((v for n, (o, v) in others.items() if o is combo), "")
+                combo.blockSignals(True)
+                combo.setCurrentIndex(max(0, combo.findData(previous)))
+                combo.blockSignals(False)
+                self.toast.show_text(f"{' + '.join(_hotkey_parts(picked))} is already used for {name}")
+                return
+        self._schedule_save()
 
     def _build_ask(self) -> QWidget:
         page, lay = self._page("Ask & Control", "Ask a question or tell your PC what to do.")
@@ -2199,7 +2466,7 @@ class DashboardWindow(QMainWindow):
         self.ask_combo.setMinimumWidth(260)
         for preset in ASK_HOTKEY_PRESETS:
             self.ask_combo.addItem(" + ".join(_hotkey_parts(preset)) if preset else "Same as commands", preset)
-        self.ask_combo.currentIndexChanged.connect(self._schedule_save)
+        self.ask_combo.currentIndexChanged.connect(lambda _i: self._on_shortcut_picked(self.ask_combo))
         self._add_setting_row(sc, "Ask shortcut", "", self.ask_combo)
         lay.addWidget(sc)
         lay.addSpacing(10)
@@ -2797,6 +3064,7 @@ class DashboardWindow(QMainWindow):
         info.addWidget(self.meeting_status)
         rh.addLayout(info, 1)
         lay.addWidget(rec)
+        lay.addWidget(self._build_live_card())
 
         src = self._settings_card()
         self.chk_meeting_mic = ToggleSwitch()
@@ -2818,6 +3086,11 @@ class DashboardWindow(QMainWindow):
         self.meeting_people.setPlaceholderText("Names, separated by commas")
         self.meeting_people.setMinimumWidth(260)
         self._add_setting_row(src, "People on the call", "Optional. Helps label who said what.", self.meeting_people)
+        self.chk_detect_calls = ToggleSwitch()
+        self.chk_detect_calls.toggled.connect(self._schedule_save)
+        self._add_setting_row(
+            src, "Offer notes when a call starts", "Zoom, Teams, Meet, WhatsApp, Slack and more.", self.chk_detect_calls
+        )
         lay.addWidget(src)
         lay.addWidget(_label("Tell others before you record a call.", "Faint"))
         lay.addSpacing(6)
@@ -2920,9 +3193,18 @@ class DashboardWindow(QMainWindow):
         _cls(save_btn, "Primary")
         for b in (self.meeting_tr_btn, delete_btn, copy_btn):
             _cls(b, "Ghost")
+        self.meeting_send_btn = QPushButton("Send notes")
+        _cls(self.meeting_send_btn, "Ghost")
+        send_menu = QMenu(self.meeting_send_btn)
+        send_menu.addAction("Email to people on the call", lambda: self._send_meeting("email"))
+        send_menu.addAction("Save to Notion", lambda: self._send_meeting("notion"))
+        send_menu.addAction("Save to Google Docs", lambda: self._send_meeting("googledocs"))
+        self.meeting_send_btn.setMenu(send_menu)
+        self.meeting_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         buttons.addWidget(self.meeting_tr_btn)
         buttons.addWidget(delete_btn)
         buttons.addStretch()
+        buttons.addWidget(self.meeting_send_btn)
         self.meeting_copy_btn, self.meeting_save_btn = copy_btn, save_btn
         for b in (self.meeting_tr_btn, delete_btn, copy_btn, save_btn):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2933,6 +3215,8 @@ class DashboardWindow(QMainWindow):
         self.meeting_result.hide()
         lay.addWidget(self.meeting_result)
 
+        lay.addWidget(self._build_ask_meetings())
+        lay.addSpacing(6)
         self.meeting_recent_label = _label("RECENT", "Eyebrow")
         lay.addWidget(self.meeting_recent_label)
         self.meeting_list = QVBoxLayout()
@@ -2983,8 +3267,16 @@ class DashboardWindow(QMainWindow):
             meeting.save()
         except OSError:
             pass
+        self._fill_from_calendar(meeting)
         self._meeting_rec, self._meeting_live = recorder, meeting
+        meeting.app = getattr(self, "_call_app", "")
         self._meeting_timer.start()
+        self._live_text = ""
+        self.live_transcript.clear()
+        self.live_notes.clear()
+        self.live_answer.hide()
+        self.live_transcript.setPlaceholderText("Listening... the first lines appear in a few seconds.")
+        self._live_timer.start()
         self._update_meeting_controls()
 
     def _stop_meeting(self, summarize: bool = True) -> None:
@@ -2992,7 +3284,10 @@ class DashboardWindow(QMainWindow):
         if recorder is None or meeting is None:
             return
         self._meeting_timer.stop()
+        self._live_timer.stop()
         self._meeting_rec = self._meeting_live = None
+        meeting.notes = self.live_notes.toPlainText().strip()
+        self._call_app = ""
         meeting.duration_sec = recorder.stop()
         meeting.timeline = recorder.timeline()
         self.meeting_people.clear()
@@ -3009,6 +3304,237 @@ class DashboardWindow(QMainWindow):
             self._summarize_meeting(meeting)
         self._update_meeting_controls()
         self._refresh_meeting_list()
+
+    # ----- live transcript, notes and catch-up while recording ---------------------
+
+    def _build_live_card(self) -> QWidget:
+        card = QFrame()
+        _cls(card, "Card")
+        self.live_card = card
+        v = QVBoxLayout(card)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(10)
+        cols = QHBoxLayout()
+        cols.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        left.addWidget(_label("LIVE TRANSCRIPT", "Eyebrow"))
+        self.live_transcript = QPlainTextEdit()
+        self.live_transcript.setReadOnly(True)
+        self.live_transcript.setMinimumHeight(200)
+        self.live_transcript.setPlainText(getattr(self, "_live_text", ""))  # kept across a theme switch
+        left.addWidget(self.live_transcript)
+        cols.addLayout(left, 3)
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.addWidget(_label("YOUR NOTES", "Eyebrow"))
+        self.live_notes = QPlainTextEdit()
+        self.live_notes.setPlaceholderText("Type anything worth remembering. The summary will cover it.")
+        self.live_notes.setMinimumHeight(200)
+        right.addWidget(self.live_notes)
+        cols.addLayout(right, 2)
+        v.addLayout(cols)
+        row = QHBoxLayout()
+        self.live_miss_btn = QPushButton("What did I miss?")
+        _cls(self.live_miss_btn, "Ghost")
+        self.live_miss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.live_miss_btn.clicked.connect(self._what_did_i_miss)
+        row.addWidget(self.live_miss_btn)
+        row.addStretch()
+        self.live_engine = _label("", "Faint")
+        row.addWidget(self.live_engine)
+        v.addLayout(row)
+        self.live_answer = QLabel()
+        self.live_answer.setWordWrap(True)
+        self.live_answer.setTextFormat(Qt.TextFormat.MarkdownText)
+        self.live_answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.live_answer.hide()
+        v.addWidget(self.live_answer)
+        card.hide()
+        return card
+
+    def _live_tick(self) -> None:
+        rec = self._meeting_rec
+        if rec is None or (self._live_job is not None and self._live_job.isRunning()):
+            return  # the audio keeps collecting until the last chunk is done
+        samples = rec.take_live_audio()
+        if len(samples) == 0 or speech_seconds(samples) < 1.0:
+            return
+        config = self.config
+        # Online first: the offline model is slower than real time on most laptops,
+        # so it is only used when there is no API key.
+        use_offline = not config.active_api_key() and offline.is_available(config)
+        if not use_offline and not config.active_api_key():
+            self.live_engine.setText("Live transcript needs an API key or the offline model")
+            return
+        self.live_engine.setText("On this PC" if use_offline else f"Using {providers.get(config.provider).name}")
+
+        def run() -> str:
+            if use_offline:
+                return offline.transcribe_samples(samples, config)[0]
+            return transcribe_audio(meetings.samples_to_wav(samples), config).text
+
+        job = _BackgroundJob(run)
+        job.done.connect(self._on_live_text)
+        job.failed.connect(lambda msg: self.live_engine.setText("Live transcript paused: " + msg[:80]))
+        job.finished.connect(lambda j=job: (self._meeting_jobs.discard(j), j.deleteLater()))
+        self._meeting_jobs.add(job)
+        self._live_job = job
+        job.start()
+
+    def _on_live_text(self, text: object) -> None:
+        piece = " ".join(str(text or "").split())
+        if not piece or self._meeting_rec is None:
+            return
+        self._live_text = (self._live_text + "\n\n" + piece).strip()
+        bar = self.live_transcript.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 4
+        self.live_transcript.setPlainText(self._live_text)
+        if at_end:
+            bar.setValue(bar.maximum())
+
+    def _what_did_i_miss(self) -> None:
+        heard = self._live_text.strip()
+        if not heard:
+            self.live_answer.setText("Nothing has been transcribed yet. Try again in a few seconds.")
+            self.live_answer.show()
+            return
+        notes = self.live_notes.toPlainText().strip()
+        prompt = (
+            "You help someone who is in a call right now and lost track. From the live transcript so far, give a "
+            "short catch-up: what is being discussed now, anything decided, and anything asked of the user. "
+            "At most 5 short bullet points. Use only the transcript."
+        )
+        user = f"Live transcript so far:\n{heard[-20000:]}" + (f"\n\nMy notes:\n{notes}" if notes else "")
+        self.live_miss_btn.setEnabled(False)
+        self.live_answer.setText("Catching you up...")
+        self.live_answer.show()
+        config = self.config
+
+        def done(text: object) -> None:
+            self.live_miss_btn.setEnabled(True)
+            self.live_answer.setText(str(text).strip())
+
+        def failed(msg: str) -> None:
+            self.live_miss_btn.setEnabled(True)
+            self.live_answer.setText(msg)
+
+        job = _BackgroundJob(lambda: ask_model(config, prompt, user))
+        job.done.connect(done)
+        job.failed.connect(failed)
+        job.finished.connect(lambda j=job: (self._meeting_jobs.discard(j), j.deleteLater()))
+        self._meeting_jobs.add(job)
+        job.start()
+
+    # ----- questions across past meetings ---------------------------------------
+
+    def _build_ask_meetings(self) -> QWidget:
+        box = QWidget()
+        outer = QVBoxLayout(box)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(10)
+        outer.addWidget(_label("ASK YOUR MEETINGS", "Eyebrow"))
+        card = QFrame()
+        _cls(card, "Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(10)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.ask_meetings_input = QLineEdit()
+        self.ask_meetings_input.setPlaceholderText("What did we decide about pricing? What do I owe Rahul?")
+        self.ask_meetings_input.setStyleSheet("QLineEdit { border-radius: 12px; padding: 9px 12px; }")
+        self.ask_meetings_input.returnPressed.connect(self._ask_meetings)
+        row.addWidget(self.ask_meetings_input, 1)
+        self.ask_meetings_btn = QPushButton("Ask")
+        _cls(self.ask_meetings_btn, "Primary")
+        self.ask_meetings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ask_meetings_btn.clicked.connect(self._ask_meetings)
+        row.addWidget(self.ask_meetings_btn)
+        v.addLayout(row)
+        self.ask_meetings_answer = QLabel()
+        self.ask_meetings_answer.setWordWrap(True)
+        self.ask_meetings_answer.setTextFormat(Qt.TextFormat.MarkdownText)
+        self.ask_meetings_answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.ask_meetings_answer.hide()
+        v.addWidget(self.ask_meetings_answer)
+        self.ask_meetings_sources = QHBoxLayout()
+        self.ask_meetings_sources.setSpacing(8)
+        v.addLayout(self.ask_meetings_sources)
+        outer.addWidget(card)
+        return box
+
+    def _ask_meetings(self) -> None:
+        question = self.ask_meetings_input.text().strip()
+        if not question:
+            return
+        limit = 400_000 if self.config.provider == "gemini" else 90_000
+        text, used = meetings.corpus(meetings.load_meetings(limit=200), limit)
+        while self.ask_meetings_sources.count():
+            item = self.ask_meetings_sources.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not used:
+            self.ask_meetings_answer.setText("No summarized meetings yet. Record or drop one first.")
+            self.ask_meetings_answer.show()
+            return
+        from datetime import datetime as _dt
+
+        prompt = (
+            "Answer the user's question using only their past meetings below. Each meeting starts with a number "
+            "in brackets. Be brief and specific (names, dates, numbers). Mention which meeting each point comes "
+            "from by its title and date. If the meetings do not say, reply that you could not find it. "
+            f"Today is {_dt.now():%A %d %B %Y}. On the very last line write SOURCES: and the numbers of the "
+            "meetings you used, like SOURCES: 2, 5"
+        )
+        self.ask_meetings_btn.setEnabled(False)
+        self.ask_meetings_answer.setText("Looking through your meetings...")
+        self.ask_meetings_answer.show()
+        config = self.config
+
+        def done(raw: object) -> None:
+            self.ask_meetings_btn.setEnabled(True)
+            answer, nums = meetings.split_sources(str(raw))
+            self.ask_meetings_answer.setText(answer or "No answer.")
+            for n in nums:
+                if 1 <= n <= len(used):
+                    m = used[n - 1]
+                    b = QPushButton(m.display_title()[:48])
+                    _cls(b, "Ghost")
+                    b.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b.setToolTip("Open this meeting")
+                    b.clicked.connect(lambda _=False, mm=m: self._show_meeting(mm))
+                    self.ask_meetings_sources.addWidget(b)
+            self.ask_meetings_sources.addStretch()
+
+        def failed(msg: str) -> None:
+            self.ask_meetings_btn.setEnabled(True)
+            self.ask_meetings_answer.setText(msg)
+
+        job = _BackgroundJob(lambda: ask_model(config, prompt, f"Question: {question}\n\nMeetings:\n\n{text}", 120.0))
+        job.done.connect(done)
+        job.failed.connect(failed)
+        job.finished.connect(lambda j=job: (self._meeting_jobs.discard(j), j.deleteLater()))
+        self._meeting_jobs.add(job)
+        job.start()
+
+    # ----- call detection (driven by the app) -------------------------------------
+
+    @property
+    def meeting_recording(self) -> bool:
+        return self._meeting_rec is not None
+
+    def start_call_notes(self, app_name: str) -> bool:
+        """Start recording a call PageFlow noticed. Returns False if it could not start."""
+        if self._meeting_rec is not None:
+            return True
+        self._call_app = app_name
+        self._start_meeting()
+        return self._meeting_rec is not None
+
+    def stop_call_notes(self) -> None:
+        if self._meeting_rec is not None:
+            self._stop_meeting()
 
     def shutdown(self) -> None:
         """App is quitting: keep what was recorded so it can be summarized later."""
@@ -3038,6 +3564,7 @@ class DashboardWindow(QMainWindow):
         self.meeting_btn.style().unpolish(self.meeting_btn)
         self.meeting_btn.style().polish(self.meeting_btn)
         self.meeting_rec_badge.setVisible(recording)
+        self.live_card.setVisible(recording)
         self.meeting_card.setStyleSheet(f"QFrame#RecCard {{ border: 1px solid {DANGER}; }}" if recording else "")
         self.meeting_meter_fill.setStyleSheet(f"background: {DANGER if recording else ACCENT}; border-radius: 3px;")
         if recording:
@@ -3162,6 +3689,7 @@ class DashboardWindow(QMainWindow):
         self.meeting_transcript.setVisible(False)
         self.meeting_tr_btn.setText("Show transcript")
         self.meeting_copy_btn.setVisible(bool(meeting.summary))
+        self.meeting_send_btn.setVisible(bool(meeting.summary))
         self.meeting_save_btn.setVisible(meeting.done)
         # Names can be added after a call: only for recordings and audio with several speakers.
         multi = len(set(meetings.transcript_labels(meeting.transcript))) >= 2
@@ -3169,6 +3697,62 @@ class DashboardWindow(QMainWindow):
         self.meeting_names.setText(meeting.participants)
         self.meeting_result.show()
         self._refresh_meeting_list()
+
+    def _fill_from_calendar(self, meeting: meetings.Meeting) -> None:
+        """Name the meeting and its people from Google Calendar, when it is connected."""
+        cfg = self.config
+        key, uid = cfg.composio_api_key.strip(), cfg.composio_user_id.strip()
+        apps = {composio.norm(a) for a in cfg.composio_apps.split(",") if a.strip()}
+        if not key or not uid or "googlecalendar" not in apps:
+            return
+
+        def done(event: object) -> None:
+            if not isinstance(event, dict):
+                return
+            if not meeting.title and event.get("title"):
+                meeting.title = event["title"]
+            if not meeting.participants and event.get("people"):
+                meeting.participants = ", ".join(event["people"])
+            meeting.emails = meeting.emails or ", ".join(event.get("emails") or [])
+            try:
+                meeting.save()
+            except OSError:
+                pass
+            if self._meeting_live is meeting:
+                who = f" with {meeting.participants}" if meeting.participants else ""
+                self.toast.show_text(f"From your calendar: {meeting.display_title()}{who}"[:90])
+
+        job = _BackgroundJob(lambda: composio.current_event(key, uid))
+        job.done.connect(done)
+        job.finished.connect(lambda j=job: (self._meeting_jobs.discard(j), j.deleteLater()))
+        self._meeting_jobs.add(job)
+        job.start()
+
+    def _send_meeting(self, where: str) -> None:
+        m = self._meeting_shown
+        if m is None or not m.summary:
+            return
+        notes = meetings.plain_summary(m.summary)[:6000]
+        title = m.display_title()
+        if where == "email":
+            apps = {composio.norm(a) for a in self.config.composio_apps.split(",") if a.strip()}
+            app = "outlook" if "outlook" in apps and "gmail" not in apps else "gmail"
+            to = m.emails or m.participants
+            if not to:
+                self.toast.show_text("Add the people on the call first")
+                return
+            task = (
+                f"Send an email to {to} with the subject '{title}: meeting notes'. Body: a short friendly line "
+                f"saying these are the notes from the meeting, then the notes exactly as below.\n\n{notes}"
+            )
+        elif where == "notion":
+            app = "notion"
+            task = f"Create a new Notion page titled '{title}' with this content:\n\n{notes}"
+        else:
+            app = "googledocs"
+            task = f"Create a new Google Doc titled '{title}' with this content:\n\n{notes}"
+        self.toast.show_text("Preparing... you will be asked to approve")
+        self.app_task_requested.emit(app, task)
 
     def _toggle_meeting_transcript(self) -> None:
         show = not self.meeting_transcript.isVisible()
@@ -3417,7 +4001,7 @@ class DashboardWindow(QMainWindow):
         self.hotkey_combo.setMinimumWidth(200)
         for preset in HOTKEY_PRESETS:
             self.hotkey_combo.addItem(" + ".join(_hotkey_parts(preset)), preset)
-        self.hotkey_combo.currentIndexChanged.connect(self._schedule_save)
+        self.hotkey_combo.currentIndexChanged.connect(lambda _i: self._on_shortcut_picked(self.hotkey_combo))
         self._add_setting_row(sc, "Dictation shortcut", "", self.hotkey_combo)
         self.trigger_seg = Segmented([("hold", "Hold to talk"), ("toggle", "Press to toggle")])
         self.trigger_seg.changed.connect(self._schedule_save)
@@ -3494,11 +4078,14 @@ class DashboardWindow(QMainWindow):
         self.chk_fillers.setChecked(self.config.remove_fillers)
         self.chk_punct.setChecked(self.config.smart_punctuation)
         self.vocab_input.setText(self.config.custom_vocabulary)
+        self.snippet_list.set_items(self.config.snippets)
+        self.app_style_list.set_items(self.config.app_styles)
         self.theme_seg.set_value(self.config.theme if self.config.theme in ("system", "light", "dark") else "system")
         self.chk_animated_bg.setChecked(self.config.animated_background)
         self.chk_sounds.setChecked(self.config.sound_effects)
         self.chk_meeting_mic.setChecked(self.config.meeting_mic)
         self.chk_meeting_speakers.setChecked(self.config.meeting_speakers)
+        self.chk_detect_calls.setChecked(self.config.detect_calls)
         idx = self.meeting_speaker_combo.findData(self.config.meeting_speaker_device)
         self.meeting_speaker_combo.setCurrentIndex(max(0, idx))
         self.chk_auto_update.setChecked(self.config.auto_update)
@@ -3577,11 +4164,14 @@ class DashboardWindow(QMainWindow):
         self.config.remove_fillers = self.chk_fillers.isChecked()
         self.config.smart_punctuation = self.chk_punct.isChecked()
         self.config.custom_vocabulary = self.vocab_input.text().strip()
+        self.config.snippets = self.snippet_list.items()
+        self.config.app_styles = self.app_style_list.items()
         self.config.theme = self.theme_seg.value()
         self.config.animated_background = self.chk_animated_bg.isChecked()
         self.config.sound_effects = self.chk_sounds.isChecked()
         self.config.meeting_mic = self.chk_meeting_mic.isChecked()
         self.config.meeting_speakers = self.chk_meeting_speakers.isChecked()
+        self.config.detect_calls = self.chk_detect_calls.isChecked()
         self.config.meeting_speaker_device = str(self.meeting_speaker_combo.currentData() or "")
         self.config.auto_update = self.chk_auto_update.isChecked()
         self.config.offline_mode = self.offline_seg.value()

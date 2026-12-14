@@ -103,6 +103,7 @@ def build_system_prompt(
     remove_fillers: bool = True,
     smart_punctuation: bool = True,
     custom_vocabulary: str = "",
+    style_rule: str = "",
     source: Literal["audio", "transcript"] = "audio",
 ) -> str:
     """Construct a strict dictation prompt for English, Hindi, and Hinglish.
@@ -159,6 +160,8 @@ def build_system_prompt(
     vocab = custom_vocabulary.strip()
     if vocab:
         rules.append(f"Preferred spelling for custom terms/names: {vocab}")
+    if style_rule.strip():
+        rules.append(style_rule.strip())
 
     return "\n".join(rules)
 
@@ -169,6 +172,7 @@ def build_gemini_payload(
     remove_fillers: bool = True,
     smart_punctuation: bool = True,
     custom_vocabulary: str = "",
+    style_rule: str = "",
 ) -> dict:
     """Build the JSON payload for Gemini generateContent with inline WAV audio."""
     prompt = build_system_prompt(
@@ -176,6 +180,7 @@ def build_gemini_payload(
         remove_fillers=remove_fillers,
         smart_punctuation=smart_punctuation,
         custom_vocabulary=custom_vocabulary,
+        style_rule=style_rule,
     )
     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
     return {
@@ -225,6 +230,7 @@ def build_gemini_cleanup_payload(
     remove_fillers: bool = True,
     smart_punctuation: bool = True,
     custom_vocabulary: str = "",
+    style_rule: str = "",
 ) -> dict:
     """Payload for a Gemini text model that cleans up a raw transcript."""
     prompt = build_system_prompt(
@@ -232,6 +238,7 @@ def build_gemini_cleanup_payload(
         remove_fillers=remove_fillers,
         smart_punctuation=smart_punctuation,
         custom_vocabulary=custom_vocabulary,
+        style_rule=style_rule,
         source="transcript",
     )
     return {
@@ -248,6 +255,7 @@ def build_openrouter_payload(
     remove_fillers: bool = True,
     smart_punctuation: bool = True,
     custom_vocabulary: str = "",
+    style_rule: str = "",
 ) -> dict:
     """Build the JSON payload for OpenRouter chat/completions with audio input."""
     prompt = build_system_prompt(
@@ -255,6 +263,7 @@ def build_openrouter_payload(
         remove_fillers=remove_fillers,
         smart_punctuation=smart_punctuation,
         custom_vocabulary=custom_vocabulary,
+        style_rule=style_rule,
     )
     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
     return {
@@ -480,6 +489,7 @@ def _transcribe_stt(wav_bytes: bytes, config: AppConfig, p: providers.Provider, 
         remove_fillers=config.remove_fillers,
         smart_punctuation=config.smart_punctuation,
         custom_vocabulary=config.custom_vocabulary,
+        style_rule=config.style_rule,
         source="transcript",
     )
     try:
@@ -497,6 +507,7 @@ def _gemini_single(wav_bytes: bytes, config: AppConfig, model: str, headers: dic
         remove_fillers=config.remove_fillers,
         smart_punctuation=config.smart_punctuation,
         custom_vocabulary=config.custom_vocabulary,
+        style_rule=config.style_rule,
     )
     return _post_json(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, _extract_gemini_text)
 
@@ -522,6 +533,7 @@ def _gemini_two_step(
         remove_fillers=config.remove_fillers,
         smart_punctuation=config.smart_punctuation,
         custom_vocabulary=config.custom_vocabulary,
+        style_rule=config.style_rule,
     )
     try:
         cleaned = _post_json(
@@ -611,7 +623,7 @@ def tidy_maths(text: str) -> str:
 def live_text_needs_cleanup(text: str, config: AppConfig) -> bool:
     """True when the live transcript does not yet match the chosen language mode,
     or holds maths that the cleanup model writes in proper notation."""
-    if config.custom_vocabulary.strip() or _MATHS.search(text):
+    if config.custom_vocabulary.strip() or config.style_rule.strip() or _MATHS.search(text):
         return True
     has_devanagari = bool(_DEVANAGARI.search(text))
     if config.language_mode in ("english", "hinglish"):
@@ -637,6 +649,7 @@ def finalize_live_text(text: str, config: AppConfig, timeout: float = 8.0) -> Tr
             remove_fillers=config.remove_fillers,
             smart_punctuation=config.smart_punctuation,
             custom_vocabulary=config.custom_vocabulary,
+            style_rule=config.style_rule,
         )
         headers = {"Content-Type": "application/json", "x-goog-api-key": config.gemini_api_key.strip()}
         try:
@@ -670,6 +683,7 @@ def transcribe_audio(wav_bytes: bytes, config: AppConfig, timeout: float = 30.0)
             remove_fillers=config.remove_fillers,
             smart_punctuation=config.smart_punctuation,
             custom_vocabulary=config.custom_vocabulary,
+            style_rule=config.style_rule,
         )
         headers = {
             "Content-Type": "application/json",

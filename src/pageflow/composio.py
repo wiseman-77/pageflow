@@ -335,6 +335,76 @@ def execute(key: str, user_id: str, tool: Tool, arguments: dict) -> dict:
     return data.get("data") or {}
 
 
+# ----- calendar: name a meeting and its people ---------------------------------
+
+CALENDAR_LIST = Tool("GOOGLECALENDAR_EVENTS_LIST", "List events from the primary calendar", tags=["readOnlyHint"])
+
+
+def _parse_time(value: str):
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def pick_event(items: list, now) -> dict | None:
+    """The calendar event happening now (or starting within 10 minutes) with its
+    title, people and their emails. All-day events and events without others are skipped."""
+    from datetime import timedelta
+
+    best = None
+    for ev in items or []:
+        if not isinstance(ev, dict) or ev.get("status") == "cancelled":
+            continue
+        start = _parse_time(str((ev.get("start") or {}).get("dateTime") or ""))
+        end = _parse_time(str((ev.get("end") or {}).get("dateTime") or ""))
+        if start is None or end is None or not (start - timedelta(minutes=10) <= now <= end):
+            continue
+        people, emails = [], []
+        for a in ev.get("attendees") or []:
+            if not isinstance(a, dict) or a.get("self") or a.get("resource"):
+                continue
+            email = str(a.get("email") or "").strip()
+            name = str(a.get("displayName") or "").strip() or email.split("@")[0].replace(".", " ").title()
+            if name:
+                people.append(name)
+            if email:
+                emails.append(email)
+        found = {"title": str(ev.get("summary") or "").strip(), "people": people, "emails": emails, "start": start}
+        # Prefer the event that started most recently (back-to-back meetings).
+        if best is None or start > best["start"]:
+            best = found
+    if best is None:
+        return None
+    best.pop("start")
+    return best
+
+
+def current_event(key: str, user_id: str) -> dict | None:
+    """The meeting on the user's Google Calendar right now, or None."""
+    from datetime import datetime, timedelta
+
+    now = datetime.now().astimezone()
+    data = execute(
+        key,
+        user_id,
+        CALENDAR_LIST,
+        {
+            "timeMin": (now - timedelta(hours=1)).isoformat(timespec="seconds"),
+            "timeMax": (now + timedelta(minutes=15)).isoformat(timespec="seconds"),
+            "singleEvents": True,
+            "orderBy": "startTime",
+            "maxResults": 10,
+        },
+    )
+    items = data.get("items")
+    if items is None and isinstance(data.get("data"), dict):
+        items = data["data"].get("items")
+    return pick_event(items or [], now)
+
+
 # ----- planning with the language model -----------------------------------------
 
 PLAN_PROMPT = """You turn a user's spoken task into ONE call of an app tool.
@@ -347,6 +417,71 @@ Reply with JSON only, one of:
 {"ask": "<short question for the missing detail>"}"""
 
 
+def _type_of(spec: dict) -> str:
+    """A short type name for one schema property ("string", "array of string" ...)."""
+    if not isinstance(spec, dict):
+        return "any"
+    kind = spec.get("type")
+    if not kind and isinstance(spec.get("anyOf"), list):
+        kinds = [_type_of(s) for s in spec["anyOf"] if isinstance(s, dict) and s.get("type") != "null"]
+        return " or ".join(dict.fromkeys(kinds)) or "any"
+    if isinstance(kind, list):
+        return " or ".join(k for k in kind if k != "null") or "any"
+    if kind == "array":
+        return "array of " + _type_of(spec.get("items") or {})
+    return str(kind or "any")
+
+
+def compact_schema(schema: dict, max_chars: int = 3000) -> str:
+    """Each argument on one line with its exact type, so a long schema is never
+    cut in the middle (a cut-off type made the model send a list for a string)."""
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return "    (none)"
+    required = set(schema.get("required") or [])
+    lines = []
+    for name, spec in props.items():
+        spec = spec if isinstance(spec, dict) else {}
+        desc = " ".join(str(spec.get("description") or "").split())[:160]
+        need = ", required" if name in required else ""
+        lines.append(f"    {name} ({_type_of(spec)}{need}): {desc}".rstrip(": "))
+    text = "\n".join(lines)
+    return text if len(text) <= max_chars else text[:max_chars] + "\n    ..."
+
+
+def coerce_arguments(args: dict, schema: dict) -> dict:
+    """Fix argument types the model got wrong: a one-item list where a string is
+    expected, a string where a list is expected, "true" for a boolean."""
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return args
+    fixed = dict(args)
+    for name, value in args.items():
+        kind = _type_of(props.get(name) or {})
+        if kind == "string" and isinstance(value, list):
+            items = [str(v) for v in value if v not in (None, "")]
+            if not items:
+                fixed.pop(name)
+                continue
+            fixed[name] = items[0]
+            # More than one address for a single recipient field: the rest become extra recipients.
+            extra = next((k for k in ("extra_recipients", "cc") if k in props and k not in args), None)
+            if len(items) > 1 and extra:
+                fixed[extra] = items[1:]
+            elif len(items) > 1:
+                fixed[name] = ", ".join(items)
+        elif kind.startswith("array") and isinstance(value, str):
+            fixed[name] = [v.strip() for v in value.split(",") if v.strip()] if "@" in value else [value]
+        elif kind == "boolean" and isinstance(value, str):
+            fixed[name] = value.strip().lower() in ("true", "yes", "1")
+        elif kind in ("integer", "number") and isinstance(value, str):
+            try:
+                fixed[name] = int(value) if kind == "integer" else float(value)
+            except ValueError:
+                pass
+    return fixed
+
+
 def plan_prompt_input(task: str, tools: list[Tool], contacts: str) -> str:
     from datetime import datetime
 
@@ -355,8 +490,7 @@ def plan_prompt_input(task: str, tools: list[Tool], contacts: str) -> str:
         lines.append("User's contacts:\n" + contacts.strip()[:1500])
     lines.append("Tools:")
     for t in tools:
-        schema = json.dumps(t.schema, ensure_ascii=False)[:2500]
-        lines.append(f"- {t.slug}: {t.description}\n  schema: {schema}")
+        lines.append(f"- {t.slug}: {t.description[:400]}\n  arguments:\n{compact_schema(t.schema)}")
     return "\n".join(lines)
 
 
@@ -377,6 +511,7 @@ def parse_plan(raw: str, tools: list[Tool]) -> PlannedCall | str:
     if tool is None:
         raise ComposioError("No matching action was found in your connected apps.")
     args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
+    args = coerce_arguments(args, tool.schema)
     summary = str(data.get("summary") or tool.slug.replace("_", " ").title())
     return PlannedCall(tool, args, summary)
 

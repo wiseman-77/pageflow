@@ -99,18 +99,24 @@ otherwise "You" for the person recording (the clearest, closest voice) and "They
 Keep every point specific: numbers, dates, names, prices and deadlines exactly as said."""
 
 
-def meeting_context(participants: str = "") -> str:
+def meeting_context(participants: str = "", notes: str = "") -> str:
     """Extra prompt lines that help tell the speakers apart. (Which voice is
     the user's is settled afterwards from the recorder's timeline: given to the
     model, the timeline made it mislabel people.)"""
     names = ", ".join(n.strip() for n in participants.replace(";", ",").split(",") if n.strip())
-    if not names:
-        return ""
-    return (
-        f"People on the call: {names}. Use their names as speaker labels when you can tell who is speaking "
-        "(they introduce themselves, address each other by name, or the voice matches one already named). "
-        "When unsure, use 'Speaker 1', 'Speaker 2' and so on; never guess a name."
-    )
+    lines = []
+    if names:
+        lines.append(
+            f"People on the call: {names}. Use their names as speaker labels when you can tell who is speaking "
+            "(they introduce themselves, address each other by name, or the voice matches one already named). "
+            "When unsure, use 'Speaker 1', 'Speaker 2' and so on; never guess a name."
+        )
+    if notes.strip():
+        lines.append(
+            "The user typed these notes during the call. Treat them as important: make sure the summary "
+            "covers what they point at:\n" + notes.strip()[:4000]
+        )
+    return "\n".join(lines)
 
 
 def build_file_prompt(config: AppConfig, kind: str = "file", context: str = "") -> str:

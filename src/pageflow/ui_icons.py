@@ -101,6 +101,8 @@ def app_icon() -> QIcon:
         icon = QIcon(str(LOGO_PNG))
     return icon
 
+SNIPPET_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4.5H6.8a2 2 0 0 0-2 2v3.2L3 12l1.8 2.3v3.2a2 2 0 0 0 2 2H8"/><path d="M16 4.5h1.2a2 2 0 0 1 2 2v3.2L21 12l-1.8 2.3v3.2a2 2 0 0 1-2 2H16"/><line x1="9.5" y1="12" x2="14.5" y2="12"/></svg>"""
+
 APPS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v4"/><path d="M15 3.5v4"/><path d="M6.5 7.5h11v3.5a5.5 5.5 0 0 1-11 0Z"/><path d="M12 16.5v4"/></svg>"""
 
 APP_LOGO_DIR = ASSETS_DIR / "app_logos"

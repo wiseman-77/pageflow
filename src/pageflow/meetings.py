@@ -13,6 +13,7 @@ summary, transcript) plus <id>.wav until the summary has been made.
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import threading
@@ -183,6 +184,64 @@ def _find_mic(sc, name: str | None):
     return sc.default_microphone()
 
 
+LIVE_MAX_BLOCKS = 3000  # about 5 minutes of 0.1 s blocks
+
+
+def samples_to_wav(samples: np.ndarray) -> bytes:
+    """16 kHz mono float samples as WAV bytes."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(SAMPLE_RATE)
+        out.writeframes((np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes())
+    return buf.getvalue()
+
+
+def corpus(items: list["Meeting"], max_chars: int) -> tuple[str, list["Meeting"]]:
+    """Past meetings as numbered text for questions across meetings, newest first,
+    trimmed to max_chars. Returns the text and the meetings it includes."""
+    parts: list[str] = []
+    used: list[Meeting] = []
+    total = 0
+    for m in items:
+        if not m.done:
+            continue
+        when = datetime.fromtimestamp(m.started).strftime("%A %d %B %Y, %I:%M %p")
+        body = [f"[{len(used) + 1}] {m.display_title()} ({when})"]
+        if m.participants:
+            body.append(f"People: {m.participants}")
+        if m.summary:
+            body.append("Summary:\n" + plain_summary(m.summary))
+        if m.notes:
+            body.append("User's notes:\n" + m.notes)
+        if m.transcript:
+            body.append("Transcript:\n" + m.transcript)
+        text = "\n".join(body)
+        room = max_chars - total
+        if room < 600:
+            break
+        if len(text) > room:
+            text = text[:room] + "\n(cut)"
+        parts.append(text)
+        used.append(m)
+        total += len(text)
+    return "\n\n=====\n\n".join(parts), used
+
+
+def split_sources(raw: str) -> tuple[str, list[int]]:
+    """Split the answer from its last "SOURCES: 1, 3" line."""
+    lines = raw.strip().splitlines()
+    nums: list[int] = []
+    for i in range(len(lines) - 1, -1, -1):
+        match = re.match(r"^\W*sources?\W*:\s*(.*)$", lines[i].strip(), re.I)
+        if match:
+            nums = [int(n) for n in re.findall(r"\d+", match.group(1))]
+            del lines[i]
+            break
+    return "\n".join(lines).strip(), list(dict.fromkeys(nums))
+
+
 class MeetingRecorder:
     """Mixes the microphone and the speaker output into a WAV file."""
 
@@ -209,6 +268,9 @@ class MeetingRecorder:
         self.sources: list[str] = []
         self._stop = threading.Event()
         self._ready = threading.Event()
+        # Mixed audio not yet given to the live transcript.
+        self._live: list[np.ndarray] = []
+        self._live_lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, name="meeting-recorder", daemon=True)
 
     @property
@@ -230,6 +292,12 @@ class MeetingRecorder:
         if len(self.sources) < 2:
             return ""
         return speaking_timeline(self.rms["mic"], self.rms["speakers"])
+
+    def take_live_audio(self) -> np.ndarray:
+        """The mixed audio recorded since the last call (16 kHz mono float)."""
+        with self._live_lock:
+            chunks, self._live = self._live, []
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
     def stop(self) -> float:
         """Stop and close the file. Returns the length in seconds."""
@@ -292,6 +360,10 @@ class MeetingRecorder:
                     np.clip(mix, -1.0, 1.0, out=mix)
                     self.level = min(1.0, float(np.sqrt(np.mean(mix * mix))) * 6)
                     out.writeframes((mix * 32767).astype("<i2").tobytes())
+                    with self._live_lock:
+                        self._live.append(mix)
+                        if len(self._live) > LIVE_MAX_BLOCKS:  # nobody is reading: keep only the latest
+                            del self._live[: len(self._live) - LIVE_MAX_BLOCKS]
                     self.frames += BLOCK
         except Exception as exc:
             self.error = f"Recording stopped: {exc}"
@@ -323,6 +395,9 @@ class Meeting:
     source_name: str = ""
     participants: str = ""  # names typed by the user, comma separated
     timeline: str = ""  # "0:05-0:12 You" lines from the recorder
+    notes: str = ""  # what the user typed during the call
+    app: str = ""  # the call app, when PageFlow noticed the call starting
+    emails: str = ""  # the other people's emails, from the calendar (for sending the notes)
 
     @property
     def audio_path(self) -> Path:
