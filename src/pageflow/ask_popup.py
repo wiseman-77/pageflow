@@ -6,9 +6,11 @@ window the user was working in.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QTextBrowser, QVBoxLayout, QWidget
+
+from .speech import Speaker
 
 FONT = "font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;"
 WIDTH = 440
@@ -18,6 +20,8 @@ MAX_ANSWER_HEIGHT = 360
 class AnswerPopup(QWidget):
     insert_requested = Signal(str)
     copy_requested = Signal(str)
+    approve_requested = Signal(object)  # the app actions the user approved
+    connect_requested = Signal(str)  # an app to connect
 
     def __init__(self) -> None:
         super().__init__(
@@ -58,6 +62,10 @@ class AnswerPopup(QWidget):
             "QPushButton:hover { background: #2C2C30; color: #F5F5F5; }"
         )
         close.clicked.connect(self.hide)
+        self._speaker = Speaker()
+        self._speak_timer = QTimer(self)
+        self._speak_timer.setInterval(300)
+        self._speak_timer.timeout.connect(self._check_speaking)
         head.addWidget(close)
         lay.addLayout(head)
 
@@ -80,6 +88,10 @@ class AnswerPopup(QWidget):
         lay.addWidget(self.answer)
 
         buttons = QHBoxLayout()
+        self.read_btn = self._button("Read aloud", primary=False)
+        self.read_btn.setToolTip("Hear the answer")
+        self.read_btn.clicked.connect(self._toggle_read)
+        buttons.addWidget(self.read_btn)
         buttons.addStretch()
         self.copy_btn = self._button("Copy", primary=False)
         self.copy_btn.clicked.connect(lambda: self.copy_requested.emit(self.plain_answer()))
@@ -88,7 +100,17 @@ class AnswerPopup(QWidget):
         self.insert_btn.clicked.connect(self._on_insert)
         buttons.addWidget(self.copy_btn)
         buttons.addWidget(self.insert_btn)
+        # Approval mode: nothing is sent or changed until Approve is pressed.
+        self.cancel_btn = self._button("Cancel", primary=False)
+        self.cancel_btn.clicked.connect(self.hide)
+        self.approve_btn = self._button("Approve", primary=True)
+        self.approve_btn.setToolTip("Run these actions in your apps")
+        self.approve_btn.clicked.connect(self._on_approve)
+        buttons.addWidget(self.cancel_btn)
+        buttons.addWidget(self.approve_btn)
         lay.addLayout(buttons)
+        self._pending: object = None
+        self._set_mode(approval=False)
 
     @staticmethod
     def _button(text: str, primary: bool) -> QPushButton:
@@ -109,14 +131,69 @@ class AnswerPopup(QWidget):
         btn.setStyleSheet(style)
         return btn
 
+    def _toggle_read(self) -> None:
+        if self._speaker.is_speaking():
+            self._stop_reading()
+            return
+        if self._speaker.speak(self.plain_answer()):
+            self.read_btn.setText("Stop reading")
+            self._speak_timer.start()
+
+    def _check_speaking(self) -> None:
+        if not self._speaker.is_speaking():
+            self._stop_reading()
+
+    def _stop_reading(self) -> None:
+        self._speaker.stop()
+        self._speak_timer.stop()
+        self.read_btn.setText("Read aloud")
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        self._stop_reading()  # closing the answer also stops the voice
+        super().hideEvent(event)
+
     def plain_answer(self) -> str:
         return self.answer.toPlainText().strip()
+
+    def _set_mode(self, approval: bool) -> None:
+        for b in (self.read_btn, self.copy_btn, self.insert_btn):
+            b.setVisible(not approval)
+        for b in (self.cancel_btn, self.approve_btn):
+            b.setVisible(approval)
+        if not approval:
+            self._pending = None
+
+    def _on_approve(self) -> None:
+        pending, self._pending = self._pending, None
+        self.hide()
+        if isinstance(pending, str):
+            self.connect_requested.emit(pending)
+        elif pending:
+            self.approve_requested.emit(pending)
+
+    def show_connect(self, question: str, details: str, app: str, name: str, near: QRect) -> None:
+        self.show_answer(question, details, near)
+        self._set_mode(approval=True)
+        self.approve_btn.setText(f"Connect {name}")
+        self.approve_btn.setToolTip(f"Sign in to {name} in your browser")
+        self._pending = app
+        self.adjustSize()
+
+    def show_approval(self, question: str, details: str, pending: object, near: QRect) -> None:
+        self.show_answer(question, details, near)
+        self._set_mode(approval=True)
+        self.approve_btn.setText("Approve")
+        self.approve_btn.setToolTip("Run these actions in your apps")
+        self._pending = pending
+        self.adjustSize()
 
     def _on_insert(self) -> None:
         self.hide()
         self.insert_requested.emit(self.plain_answer())
 
     def show_answer(self, question: str, answer: str, near: QRect) -> None:
+        self._stop_reading()
+        self._set_mode(approval=False)
         self.question.setText(question)
         self.question.setVisible(bool(question))
         self.answer.setMarkdown(answer)

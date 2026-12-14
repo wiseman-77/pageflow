@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import get_args
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .audio import AudioRecorder
 from .config import AppConfig, HistoryEntry, HistoryStore, LanguageMode
-from . import actions
+from . import actions, composio, reminders
 from .ask_popup import AnswerPopup
 from .dashboard import DashboardWindow
 from .floating_pill import FloatingPill
@@ -25,9 +27,12 @@ from .sounds import play_pop
 from .transcriber import (
     TranscriptionError,
     TranscriptionResult,
+    apply_restart,
+    tidy_maths,
     finalize_live_text,
     prewarm,
     AssistantReply,
+    ask_model,
     run_voice_assistant,
     transcribe_audio,
 )
@@ -45,6 +50,7 @@ BACKGROUND_FLAG = "--background"
 # model for this long (or the wait Gemini asks for, if longer) instead of
 # failing through every online model first on each dictation.
 MIN_QUOTA_PAUSE_SEC = 60.0
+MIN_SPEECH_SECONDS = 0.25  # less voice than this counts as silence and is not sent
 DEFAULT_QUOTA_PAUSE_SEC = 300.0
 _online_paused_until = 0.0
 
@@ -141,16 +147,158 @@ class CommandWorker(QThread):
             reply = run_voice_assistant(self.wav_bytes, selected, self.config)
             if self.ask_only and reply.kind == "text":
                 reply.kind = "answer"
+            if reply.kind == "answer" and self.config.composio_api_key.strip():
+                rescued = composio.rescue_answer(reply.question, reply.text)
+                if rescued:
+                    reply.kind, reply.actions, reply.text = "action", [rescued], ""
             if reply.kind == "action" and reply.actions:
-                result = actions.run_actions(reply.actions, actions.parse_contacts(self.config.whatsapp_contacts))
-                reply.text = result.message
-                if result.popup:
-                    reply.question, reply.answer_popup = result.popup_title, result.popup
+                contacts = self.config.whatsapp_contacts
+                reply.actions = route_to_apps(reply.actions, self.config)
+                local = [s for s in reply.actions if s.get("action") != "app_task"]
+                tasks = [s for s in reply.actions if s.get("action") == "app_task"]
+                if local:
+                    result = actions.run_actions(local, actions.parse_contacts(contacts), actions.parse_emails(contacts))
+                    reply.text = result.message
+                    if result.popup:
+                        reply.question, reply.answer_popup = result.popup_title, result.popup
+                if tasks:
+                    plan_app_tasks(tasks, self.config, reply)
             self.succeeded.emit(reply, self.duration_sec, bool(selected.strip()), previous)
-        except (TranscriptionError, actions.ActionError) as exc:
+        except (TranscriptionError, actions.ActionError, composio.ComposioError) as exc:
             self.failed.emit(str(exc), previous)
         except Exception as exc:
             self.failed.emit(f"Unexpected error: {exc}", previous)
+
+
+APP_ANSWER_PROMPT = (
+    "Answer the user's request using only this data from their app. Be brief and clear. Use a short "
+    "markdown list for several items (sender, subject, time, and so on). Never show raw IDs or JSON."
+)
+
+
+def route_to_apps(steps: list[dict], config: AppConfig) -> list[dict]:
+    """Email and calendar drafts go to the connected app instead (sent only after Approve)."""
+    if not config.composio_api_key.strip():
+        return steps
+    apps = {a.strip() for a in config.composio_apps.split(",") if a.strip()}
+    mail = next((a for a in ("gmail", "outlook") if a in apps), "")
+    cal = next((a for a in ("googlecalendar", "outlook") if a in apps), "")
+    out = []
+    for step in steps:
+        kind = step.get("action")
+        if kind == "email_draft" and mail:
+            task = (f"Send an email to {step.get('to', '')} with subject \"{step.get('subject', '')}\" "
+                    f"and this body:\n{step.get('body', '')}")
+            out.append({"action": "app_task", "app": mail, "task": task})
+        elif kind == "calendar_event" and cal:
+            details = ", ".join(f"{k}: {v}" for k, v in step.items() if k != "action" and v)
+            out.append({"action": "app_task", "app": cal, "task": f"Create a calendar event ({details})"})
+        else:
+            out.append(step)
+    return out
+
+
+def plan_app_tasks(tasks: list[dict], config: AppConfig, reply: AssistantReply) -> None:
+    """Work out each spoken app task. Reads run now and answer in the popup;
+    anything that sends or changes something is kept for the user to approve."""
+    key, uid = config.composio_api_key.strip(), config.composio_user_id.strip()
+    if not key or not uid:
+        raise composio.ComposioError("Add your Composio API key on the Ask & Control page to use your apps.")
+    notes: list[str] = []
+    pending: list[composio.PlannedCall] = []
+    connected = {composio.norm(a) for a in config.composio_apps.split(",") if a.strip()}
+    rechecked = False
+    for step in tasks:
+        app = composio.norm(str(step.get("app", "")))
+        task = str(step.get("task", "")).strip()
+        if not task:
+            continue
+        if app and app not in connected and not rechecked:
+            # Maybe connected since the last check (for example on Composio's own site).
+            rechecked = True
+            apps = composio.connected_apps(key, uid)
+            config.composio_apps = ",".join(apps)
+            connected = {composio.norm(a) for a in apps}
+        if app and app not in connected:
+            name = composio.display_name(app)
+            notes.append(f"**{name} is not connected yet.** Connect it once, then say the command again.")
+            reply.connect_app = reply.connect_app or app
+            continue
+        tools = [t for t in composio.find_tools(key, uid, f"{app}: {task}" if app else task) if not t.blocked]
+        if not tools:
+            notes.append(f"No action found in {app or 'your apps'} for: {task}")
+            continue
+        raw = ask_model(config, composio.PLAN_PROMPT, composio.plan_prompt_input(task, tools, config.whatsapp_contacts))
+        plan = composio.parse_plan(raw, tools)
+        if isinstance(plan, str):
+            notes.append(plan)
+        elif plan.tool.read_only:
+            data = composio.execute(key, uid, plan.tool, plan.arguments)
+            composio.log_action(plan.summary, True, plan.tool.app)
+            notes.append(ask_model(config, APP_ANSWER_PROMPT, f"Request: {task}\nData: {json.dumps(data, ensure_ascii=False)[:14000]}"))
+        else:
+            pending.append(plan)
+    extra = "\n\n".join(notes)
+    if pending:
+        reply.pending = pending
+        reply.question = "Approve this?" if len(pending) == 1 else f"Approve these {len(pending)} actions?"
+        cards = "\n\n---\n\n".join(composio.describe(p) for p in pending)
+        reply.answer_popup = (extra + "\n\n---\n\n" + cards) if extra else cards
+        reply.text = "Waiting for approval"
+    elif reply.connect_app and len(notes) == 1:
+        reply.question = "Connect an app"
+        reply.answer_popup = extra
+        reply.text = "App not connected"
+    elif notes:
+        reply.question = reply.question or "From your apps"
+        reply.answer_popup = (reply.answer_popup + "\n\n" + extra).strip()
+        reply.text = "Done"
+
+
+class AppTaskWorker(QThread):
+    """Runs approved app actions off the UI thread."""
+
+    finished_all = Signal(bool, str)  # all ok, markdown report
+
+    def __init__(self, calls: list, config: AppConfig) -> None:
+        super().__init__()
+        self.calls = calls
+        self.config = config
+
+    def run(self) -> None:
+        lines, ok = [], True
+        key, uid = self.config.composio_api_key, self.config.composio_user_id
+        for call in self.calls:
+            try:
+                composio.execute(key, uid, call.tool, call.arguments)
+                lines.append(f"Done: {call.summary}")
+                composio.log_action(call.summary, True, call.tool.app)
+            except composio.ComposioError as exc:
+                ok = False
+                lines.append(f"Failed: {call.summary}\n\n{exc}")
+                composio.log_action(call.summary, False, call.tool.app)
+            except Exception as exc:
+                ok = False
+                lines.append(f"Failed: {call.summary}\n\nUnexpected error: {exc}")
+                composio.log_action(call.summary, False, call.tool.app)
+        self.finished_all.emit(ok, "\n\n".join(lines))
+
+
+class _CallWorker(QThread):
+    """Runs one network call off the UI thread."""
+
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            self.done.emit(self._fn())
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class UpdateWorker(QThread):
@@ -217,6 +365,12 @@ class PageFlowController(QObject):
         self.answer_popup = AnswerPopup()
         self.answer_popup.insert_requested.connect(self._insert_answer)
         self.answer_popup.copy_requested.connect(self._copy_answer)
+        self.answer_popup.approve_requested.connect(self._run_approved)
+        self.answer_popup.connect_requested.connect(self._connect_app)
+        self._connect_wait: tuple[str, int] = ("", 0)
+        self._connect_timer = QTimer(self)
+        self._connect_timer.setInterval(5000)
+        self._connect_timer.timeout.connect(self._check_connected)
 
         self._sig_start.connect(self.start_recording)
         self._sig_stop.connect(self.stop_and_transcribe)
@@ -252,6 +406,12 @@ class PageFlowController(QObject):
         if self.config.command_hotkey or self.config.ask_hotkey:
             actions.preload_apps()
 
+        # Reminders and timers set by voice: checked every second.
+        self._started_at = datetime.now()
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.timeout.connect(self._check_reminders)
+        self._reminder_timer.start(1000)
+
         self._update_worker: UpdateWorker | None = None
         self._pending_update: tuple[str, str] | None = None
         self._manual_check = False
@@ -262,6 +422,28 @@ class PageFlowController(QObject):
             self._update_timer.start(updater.CHECK_INTERVAL_MS)
         if updater.UPDATED_FLAG in sys.argv:
             QTimer.singleShot(1500, lambda: self._show_notice(f"PageFlow updated to version {__version__}."))
+
+    # ----- reminders -----------------------------------------------------
+
+    def _check_reminders(self) -> None:
+        due = reminders.pop_due()
+        if not due:
+            return
+        lines = []
+        for r in due:
+            missed = r.due_at < self._started_at
+            note = f" *(missed at {r.due_at:%I:%M %p} while PageFlow was closed)*" if missed else ""
+            lines.append(f"**{r.text}**{note}")
+        title = "Timer done" if all(r.kind == "timer" for r in due) else "Reminder"
+        self.answer_popup.show_answer(title, "\n\n".join(lines), self.pill.geometry())
+        self.tray.showMessage("PageFlow", "  /  ".join(r.text for r in due), app_icon(), 8000)
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.PlaySound("SystemNotification", winsound.SND_ALIAS | winsound.SND_ASYNC)
+            except Exception:
+                pass
 
     # ----- updates -------------------------------------------------------
 
@@ -466,6 +648,12 @@ class PageFlowController(QObject):
             and not offline_only
         ):
             live = LiveTranscriber(self.config)
+        # Show the pill and play the pop first: opening the mic can take a few
+        # hundred ms (Bluetooth headsets), and the press should feel instant.
+        self.pill.set_state("recording")
+        self.pill.repaint()
+        if self.config.sound_effects:
+            play_pop()
         try:
             self.recorder.start(
                 device_index=self.config.mic_device_index,
@@ -475,11 +663,8 @@ class PageFlowController(QObject):
             self.pill.set_state("error", f"Mic error: {str(exc)[:22]}")
             return
         self._recording_started = time.monotonic()
-        self.pill.set_state("recording")
         if mode in self.MODE_HINTS:
             self.pill.show_info(self.MODE_HINTS[mode])
-        if self.config.sound_effects:
-            play_pop()
         if live is not None:
             live.start()
             self._live = live
@@ -497,6 +682,14 @@ class PageFlowController(QObject):
             if live is not None:
                 live.cancel()
             self.pill.set_state("idle")
+            return
+        if self.recorder.last_speech_seconds < MIN_SPEECH_SECONDS:
+            # Silence: models make up text for it, so nothing is sent.
+            if live is not None:
+                live.cancel()
+            self._mode = "dictation"
+            self.pill.set_state("idle")
+            self.pill.show_info("Nothing heard", duration_ms=1400)
             return
 
         self.pill.set_state("processing")
@@ -517,6 +710,66 @@ class PageFlowController(QObject):
         self._workers.add(worker)
         worker.start()
 
+    def _run_approved(self, calls: object) -> None:
+        if not isinstance(calls, list) or not calls:
+            return
+        self.pill.show_info("Working...", duration_ms=4000)
+        worker = AppTaskWorker(calls, self.config)
+        worker.finished_all.connect(self._on_app_tasks_done)
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _connect_app(self, app: str) -> None:
+        """Open the app's sign-in page, then watch until Composio shows it connected."""
+        key, uid = self.config.composio_api_key.strip(), self.config.composio_user_id.strip()
+        name = composio.display_name(app)
+        self.pill.show_info(f"Opening {name} sign-in...", duration_ms=2500)
+        worker = _CallWorker(lambda: composio.connect_link(key, uid, app))
+
+        def opened(url: object) -> None:
+            QDesktopServices.openUrl(QUrl(str(url)))
+            self._connect_wait = (app, 36)  # check every 5 s, about 3 minutes
+            self._connect_timer.start()
+
+        worker.done.connect(opened)
+        worker.failed.connect(lambda msg: self.answer_popup.show_answer("Could not connect", msg, self.pill.geometry()))
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _check_connected(self) -> None:
+        app, left = self._connect_wait
+        if not app or left <= 0:
+            self._connect_timer.stop()
+            return
+        self._connect_wait = (app, left - 1)
+        key, uid = self.config.composio_api_key.strip(), self.config.composio_user_id.strip()
+        worker = _CallWorker(lambda: composio.connected_apps(key, uid))
+
+        def got(apps: object) -> None:
+            if not isinstance(apps, list) or self._connect_wait[0] != app:
+                return
+            if composio.norm(app) in {composio.norm(a) for a in apps}:
+                self._connect_timer.stop()
+                self._connect_wait = ("", 0)
+                self.config.composio_apps = ",".join(apps)
+                self.config.save()
+                self.dashboard.refresh_composio_chips()
+                self._show_notice(f"{composio.display_name(app)} is connected. Say your command again.")
+                self.pill.show_info(f"{composio.display_name(app)} connected", duration_ms=2600)
+
+        worker.done.connect(got)
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _on_app_tasks_done(self, ok: bool, report: str) -> None:
+        if ok and report.count("\n") == 0:
+            self.pill.show_info(report.removeprefix("Done: ")[:60] or "Done", duration_ms=2600)
+            return
+        self.answer_popup.show_answer("Done" if ok else "Something went wrong", report, self.pill.geometry())
+
     def _show_notice(self, message: str) -> None:
         self.tray.showMessage("PageFlow", message, app_icon(), 4000)
 
@@ -525,9 +778,12 @@ class PageFlowController(QObject):
         worker.deleteLater()
 
     def _on_transcription_success(self, text: str, duration: float) -> None:
-        cleaned = text.strip()
+        cleaned, restarted = apply_restart(text.strip())
+        cleaned = tidy_maths(cleaned)
         if not cleaned:
             self.pill.set_state("idle")
+            if restarted:
+                self.pill.show_info("Cleared", duration_ms=1400)
             return
 
         paste_text_to_active_window(
@@ -552,6 +808,19 @@ class PageFlowController(QObject):
         prev = previous if isinstance(previous, str) else None
         if reply.kind == "action":
             self._restore_clipboard(prev)
+            if reply.connect_app and not reply.pending:
+                self.pill.set_state("done", reply.text)
+                self.answer_popup.show_connect(
+                    reply.question, reply.answer_popup, reply.connect_app,
+                    composio.display_name(reply.connect_app), self.pill.geometry()
+                )
+                return
+            if reply.pending:
+                self.pill.set_state("done", "Waiting for approval")
+                self.answer_popup.show_approval(
+                    reply.question, reply.answer_popup, reply.pending, self.pill.geometry()
+                )
+                return
             self.pill.set_state("done", reply.text)
             if reply.answer_popup:
                 self.answer_popup.show_answer(reply.question, reply.answer_popup, self.pill.geometry())
@@ -631,6 +900,7 @@ class PageFlowController(QObject):
 
     def quit(self) -> None:
         self.hotkeys.stop()
+        self.dashboard.shutdown()  # saves a meeting that is still recording
         if self.recorder.is_recording:
             self.recorder.stop()
         # Give in-flight transcriptions a bounded chance to finish before exit.

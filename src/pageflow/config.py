@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-ProviderType = Literal["gemini", "openrouter"]
+# Provider ids are listed in providers.py: gemini, openai, groq, mistral, elevenlabs, openrouter.
+ProviderType = str
 LanguageMode = Literal["auto", "english", "hindi", "hinglish"]
 TriggerMode = Literal["hold", "toggle"]
 
@@ -118,12 +119,23 @@ class AppConfig:
     offline_model: str = "small"
     openrouter_api_key: str = ""
     openrouter_model: str = "google/gemini-2.5-flash"
+    # Keys and chosen models of the other providers, by provider id.
+    provider_keys: dict = field(default_factory=dict)
+    provider_models: dict = field(default_factory=dict)
     language_mode: LanguageMode = "auto"
     hotkey: str = "ctrl+space"
     command_hotkey: str = "ctrl+win+alt"  # "" turns command mode off
+    meeting_mic: bool = True  # Summarize page: record your microphone
+    meeting_speakers: bool = True  # ...and what plays through the speakers (the other people)
+    meeting_speaker_device: str = ""  # output device for call audio; "" = Windows default
     ask_hotkey: str = ""  # "" = same as the command shortcut
     # WhatsApp numbers for "message <name> on WhatsApp", one "Name: number" per line.
     whatsapp_contacts: str = ""
+    # Saved routines for commands, one per line: "Start work: open Gmail, open Slack, open Downloads".
+    routines: str = ""
+    composio_api_key: str = ""
+    composio_user_id: str = ""  # made once; Composio keeps the user's connections under it
+    composio_apps: str = ""  # connected app slugs, comma separated (refreshed from Composio)
     trigger_mode: TriggerMode = "hold"
     auto_paste: bool = True
     remove_fillers: bool = True
@@ -159,15 +171,27 @@ class AppConfig:
             encoding="utf-8",
         )
 
-    def active_api_key(self) -> str:
-        if self.provider == "gemini":
+    def api_key_for(self, provider: str) -> str:
+        if provider == "gemini":
             return self.gemini_api_key.strip()
-        return self.openrouter_api_key.strip()
+        if provider == "openrouter":
+            return self.openrouter_api_key.strip()
+        return str(self.provider_keys.get(provider, "")).strip()
+
+    def model_for(self, provider: str) -> str:
+        if provider == "gemini":
+            return self.gemini_model.strip() or GEMINI_MODELS[0]
+        if provider == "openrouter":
+            return self.openrouter_model.strip() or OPENROUTER_MODELS[0]
+        from .providers import get
+
+        return str(self.provider_models.get(provider, "")).strip() or (get(provider).models or [""])[0]
+
+    def active_api_key(self) -> str:
+        return self.api_key_for(self.provider)
 
     def active_model(self) -> str:
-        if self.provider == "gemini":
-            return self.gemini_model.strip() or GEMINI_MODELS[0]
-        return self.openrouter_model.strip() or OPENROUTER_MODELS[0]
+        return self.model_for(self.provider)
 
 
 @dataclass

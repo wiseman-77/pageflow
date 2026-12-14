@@ -3,8 +3,8 @@ for a song", "find my resume", "message a friend on WhatsApp").
 
 The model only picks actions from this fixed list and fills in their values;
 PageFlow runs them, up to MAX_STEPS in a row. Nothing here deletes files,
-sends messages, shuts down or runs arbitrary commands: WhatsApp messages are
-only drafted, and the user presses Enter to send.
+sends messages, shuts down or runs arbitrary commands: WhatsApp messages,
+emails and calendar events are only drafted, and the user sends or saves them.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import threading
 import time
 import webbrowser
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, quote_plus, urlparse
 
@@ -44,8 +45,8 @@ VOLUME_CHANGES = {"up", "down", "mute"}
 # Each volume key press moves Windows volume by 2%.
 DEFAULT_VOLUME_STEPS = 5
 
-# Most steps run for one spoken request ("open Notepad and write a poem").
-MAX_STEPS = 4
+# Most steps run for one spoken request ("open Notepad and write a poem", or a saved routine).
+MAX_STEPS = 8
 MAX_WAIT_SEC = 5.0
 
 # Search pages for "search <site> for <query>". {q} is the URL-encoded query.
@@ -87,7 +88,22 @@ ACTION_HELP = """PC actions you can run (instead of answering):
 - {"action": "volume", "change": "up" | "down" | "mute", "steps": <1-25, optional>}
 - {"action": "open_folder", "folder": "downloads" | "documents" | "desktop" | "pictures" | "music" | "videos" | "home"}
 - {"action": "lock_pc"}
-For a request with several steps, reply with a JSON list of up to 4 actions, for example
+- {"action": "window", "do": "close" | "minimize" | "maximize" | "snap_left" | "snap_right" | "switch" | "show_desktop"}
+  (acts on the window in front; "close" is like clicking its X, so apps still ask to save)
+- {"action": "screenshot", "area": "full" | "select"}
+  ("full" saves the whole screen to Pictures > Screenshots; "select" lets the user drag a region)
+- {"action": "brightness", "change": "up" | "down" | "set", "level": <0-100, for "set">}
+- {"action": "open_settings", "page": "wifi" | "bluetooth" | "display" | "sound" | "battery" | "apps" | "windows_update" | "notifications" | "mouse" | "printers" | "default_apps" | "night_light" | "background" | "storage" | "network" | "microphone" | "keyboard"}
+- {"action": "email_draft", "to": "<email address or contact name>", "subject": "<subject>", "body": "<the email>"}
+  (opens a new email in the user's email app, ready to send; it is never sent for them. Write a
+  complete email with no placeholders such as [Your Name]; end without a name if unknown)
+- {"action": "calendar_event", "title": "<title>", "start": "YYYY-MM-DDTHH:MM" | "YYYY-MM-DD", "end": "<same format, optional>", "location": "<optional>", "details": "<optional>"}
+  (opens a filled Google Calendar event; the user clicks Save. A date only = an all-day event)
+- {"action": "reminder", "text": "<what to remind>", "in_minutes": <number> } or {"action": "reminder", "text": "...", "at": "YYYY-MM-DDTHH:MM"}
+- {"action": "timer", "minutes": <number>, "label": "<optional>"}
+- {"action": "list_reminders"}
+- {"action": "cancel_reminders"}
+For a request with several steps, reply with a JSON list of up to 8 actions, for example
 "open Notepad and write a poem about rain":
 ACTION [{"action": "open_app", "name": "Notepad"}, {"action": "wait", "seconds": 2}, {"action": "type_text", "text": "<the poem>"}]"""
 
@@ -265,20 +281,24 @@ def _tap(key: object, times: int = 1) -> None:
         controller.tap(key)
 
 
-def run_actions(steps: list[dict], contacts: dict[str, str] | None = None) -> ActionResult:
+def run_actions(
+    steps: list[dict], contacts: dict[str, str] | None = None, emails: dict[str, str] | None = None
+) -> ActionResult:
     """Run up to MAX_STEPS actions in order. The last result (or the first one
     with a popup) is returned."""
     result = ActionResult("Done")
     for i, step in enumerate(steps[:MAX_STEPS]):
         if i:
             time.sleep(0.3)  # let the previous window open and take focus
-        step_result = run_action(step, contacts)
+        step_result = run_action(step, contacts, emails)
         if step_result.popup or not result.popup:
             result = step_result
     return result
 
 
-def run_action(action: dict, contacts: dict[str, str] | None = None) -> ActionResult:
+def run_action(
+    action: dict, contacts: dict[str, str] | None = None, emails: dict[str, str] | None = None
+) -> ActionResult:
     """Run one action from the fixed list."""
     kind = str(action.get("action", "")).lower()
 
@@ -301,6 +321,23 @@ def run_action(action: dict, contacts: dict[str, str] | None = None) -> ActionRe
 
         paste_text_to_active_window(text, auto_paste=True, restore_clipboard=True)
         return ActionResult("Typed")
+
+    if kind == "email_draft":
+        return email_draft(
+            str(action.get("to", "")), str(action.get("subject", "")), str(action.get("body", "")), emails or {}
+        )
+
+    if kind == "calendar_event":
+        return calendar_event(action)
+
+    if kind in ("reminder", "timer", "list_reminders", "cancel_reminders"):
+        return reminder_action(kind, action)
+
+    if kind == "screenshot":
+        return screenshot(str(action.get("area", "full")))
+
+    if kind == "brightness":
+        return ActionResult(set_brightness(str(action.get("change", "")), action.get("level")))
 
     if kind == "wait":
         try:
@@ -377,7 +414,261 @@ def _run_simple(kind: str, action: dict) -> str:
             ctypes.windll.user32.LockWorkStation()
         return "Locking your PC"
 
+    if kind == "window":
+        return window_action(str(action.get("do", "")))
+
+    if kind == "open_settings":
+        page = str(action.get("page", "")).lower().strip().replace(" ", "_").replace("-", "_")
+        uri = SETTINGS_PAGES.get(page)
+        if uri is None:
+            raise ActionError("I can't open that settings page")
+        os.startfile(uri)  # type: ignore[attr-defined]
+        return f"Opening {page.replace('_', ' ')} settings"
+
     raise ActionError("I can't do that yet")
+
+
+# ----- windows, screen and settings ------------------------------------------
+
+# Settings pages from Microsoft's "Launch the Windows Settings app" list.
+SETTINGS_PAGES = {
+    "wifi": "ms-settings:network-wifi",
+    "bluetooth": "ms-settings:bluetooth",
+    "display": "ms-settings:display",
+    "sound": "ms-settings:sound",
+    "battery": "ms-settings:batterysaver",
+    "apps": "ms-settings:appsfeatures",
+    "windows_update": "ms-settings:windowsupdate",
+    "update": "ms-settings:windowsupdate",
+    "notifications": "ms-settings:notifications",
+    "mouse": "ms-settings:mousetouchpad",
+    "touchpad": "ms-settings:mousetouchpad",
+    "printers": "ms-settings:printers",
+    "default_apps": "ms-settings:defaultapps",
+    "night_light": "ms-settings:nightlight",
+    "background": "ms-settings:personalization-background",
+    "wallpaper": "ms-settings:personalization-background",
+    "storage": "ms-settings:storagesense",
+    "network": "ms-settings:network-status",
+    "internet": "ms-settings:network-status",
+    "microphone": "ms-settings:privacy-microphone",
+    "keyboard": "ms-settings:keyboard",
+}
+
+# Windows that must never be closed or moved by voice.
+_SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}
+
+
+def _foreground():
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return user32, hwnd, buf.value, pid.value
+
+
+def window_action(do: str) -> ActionResult:
+    from pynput import keyboard
+
+    do = do.lower().strip()
+    if not IS_WINDOWS:
+        raise ActionError("Window controls work on Windows only")
+    if do == "show_desktop":
+        with keyboard.Controller().pressed(keyboard.Key.cmd):
+            _tap(keyboard.KeyCode.from_char("d"))
+        return ActionResult("Showing desktop")
+    if do == "switch":
+        with keyboard.Controller().pressed(keyboard.Key.alt):
+            _tap(keyboard.Key.tab)
+        return ActionResult("Switched window")
+    if do in ("snap_left", "snap_right"):
+        with keyboard.Controller().pressed(keyboard.Key.cmd):
+            _tap(keyboard.Key.left if do == "snap_left" else keyboard.Key.right)
+        return ActionResult("Snapped " + do.split("_")[1])
+    user32, hwnd, cls, pid = _foreground()
+    if not hwnd or cls in _SHELL_CLASSES or pid == os.getpid():
+        raise ActionError("No app window is in front")
+    if do == "close":
+        user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE, the same as clicking X
+        return ActionResult("Closing window")
+    if do in ("minimize", "maximize"):
+        user32.ShowWindow(hwnd, 6 if do == "minimize" else 3)  # SW_MINIMIZE / SW_MAXIMIZE
+        return ActionResult(do.title() + "d")
+    raise ActionError("Unknown window control")
+
+
+def screenshot(area: str = "full") -> ActionResult:
+    """Windows' own screenshot keys: Win+PrtSc saves the screen, Win+Shift+S lets you pick an area."""
+    from pynput import keyboard
+
+    if area == "select":
+        with keyboard.Controller().pressed(keyboard.Key.cmd), keyboard.Controller().pressed(keyboard.Key.shift):
+            _tap(keyboard.KeyCode.from_char("s"))
+        return ActionResult("Drag to pick an area")
+    time.sleep(0.4)  # let the pill fade so it is not in the picture
+    with keyboard.Controller().pressed(keyboard.Key.cmd):
+        _tap(keyboard.Key.print_screen)
+    return ActionResult("Screenshot saved to Pictures > Screenshots")
+
+
+def set_brightness(change: str, level: object = None) -> str:
+    """Laptop screen brightness through WMI. External monitors do not support it."""
+    change = change.lower().strip()
+    script = (
+        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1; "
+        "$m.CurrentBrightness"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+        )
+        current = int(out.stdout.decode(errors="replace").strip().splitlines()[-1])
+    except Exception:
+        raise ActionError("This screen's brightness can't be changed from Windows") from None
+    if change == "set":
+        try:
+            target = int(float(level))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise ActionError("Which brightness level?") from None
+    elif change in ("up", "down"):
+        target = current + (20 if change == "up" else -20)
+    else:
+        raise ActionError("Unknown brightness change")
+    target = max(0, min(100, target))
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | "
+         f"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={target}}} | Out-Null"],
+        capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+    )
+    return f"Brightness {target}%"
+
+
+# ----- email, calendar and reminders -------------------------------------------
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def parse_emails(text: str) -> dict[str, str]:
+    """Contact lines that have an email, like "Rahul: rahul@example.com" -> {"rahul": "rahul@example.com"}."""
+    emails: dict[str, str] = {}
+    for line in text.splitlines():
+        name, sep, rest = line.partition(":")
+        match = _EMAIL_RE.search(rest) if sep else None
+        if name.strip() and match:
+            emails[name.strip().lower()] = match.group(0)
+    return emails
+
+
+def email_draft(to: str, subject: str, body: str, emails: dict[str, str]) -> ActionResult:
+    """Open a new email in the default email app (a mailto: link). It is never sent automatically."""
+    to = to.strip()
+    address = to if _EMAIL_RE.fullmatch(to) else (find_contact(to, emails) if to else None)
+    query = "&".join(
+        f"{k}={quote(v)}" for k, v in (("subject", subject.strip()), ("body", body.strip())) if v
+    )
+    url = f"mailto:{quote(address or '', safe='@')}" + (f"?{query}" if query else "")
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]
+    except OSError:
+        raise ActionError("No email app is set up in Windows") from None
+    if address or not to:
+        return ActionResult("Email ready. Check it and press Send")
+    return ActionResult(
+        "Email ready. Add the address",
+        popup=f"I don't have an email address for **{to}**, so the To box is empty. "
+        "Type it in, then press Send.\n\nTip: add \"Name: their@email.com\" to your contacts on the Ask page.",
+        popup_title="Email",
+    )
+
+
+def _parse_when(value: str) -> tuple[datetime, bool]:
+    """'2026-12-15T13:00' -> (datetime, False); '2026-12-15' -> (date, True for all day)."""
+    value = value.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return datetime.fromisoformat(value), True
+    try:
+        return datetime.fromisoformat(value), False
+    except ValueError:
+        raise ActionError("I couldn't work out the date and time") from None
+
+
+def calendar_event_url(action: dict) -> str:
+    title = str(action.get("title", "")).strip()
+    if not title:
+        raise ActionError("What is the event called?")
+    start, all_day = _parse_when(str(action.get("start", "")))
+    end_raw = str(action.get("end", "") or "").strip()
+    if all_day:
+        end = _parse_when(end_raw)[0] + timedelta(days=1) if end_raw else start + timedelta(days=1)
+        dates = f"{start:%Y%m%d}/{end:%Y%m%d}"
+    else:
+        end = _parse_when(end_raw)[0] if end_raw else start + timedelta(hours=1)
+        if end <= start:
+            end = start + timedelta(hours=1)
+        dates = f"{start:%Y%m%dT%H%M%S}/{end:%Y%m%dT%H%M%S}"  # no Z: the calendar's own time zone
+    params = [("action", "TEMPLATE"), ("text", title), ("dates", dates)]
+    for key in ("details", "location"):
+        if str(action.get(key, "") or "").strip():
+            params.append((key, str(action[key]).strip()))
+    return "https://calendar.google.com/calendar/render?" + "&".join(f"{k}={quote(v, safe='/')}" for k, v in params)
+
+
+def calendar_event(action: dict) -> ActionResult:
+    url = calendar_event_url(action)
+    webbrowser.open(url)
+    return ActionResult("Event ready in Google Calendar. Click Save")
+
+
+def _clock(when: datetime) -> str:
+    day = "" if when.date() == datetime.now().date() else (
+        "tomorrow " if when.date() == (datetime.now() + timedelta(days=1)).date() else f"{when:%d %b} "
+    )
+    return f"{day}{when:%I:%M %p}".replace(" 0", " ").lstrip("0")
+
+
+def reminder_action(kind: str, action: dict) -> ActionResult:
+    from . import reminders
+
+    if kind == "list_reminders":
+        items = reminders.pending()
+        if not items:
+            return ActionResult("No reminders set")
+        lines = [f"- **{_clock(r.due_at)}**: {r.text}" for r in items]
+        return ActionResult(f"{len(items)} reminder(s)", popup="\n".join(lines), popup_title="Reminders")
+    if kind == "cancel_reminders":
+        n = reminders.clear()
+        return ActionResult(f"Cancelled {n} reminder(s)" if n else "No reminders to cancel")
+
+    now = datetime.now()
+    try:
+        if kind == "timer":
+            minutes = float(action.get("minutes") or 0) + float(action.get("seconds") or 0) / 60
+            if minutes <= 0:
+                raise ActionError("How long should the timer be?")
+            due = now + timedelta(minutes=minutes)
+            label = str(action.get("label", "") or "").strip()
+            mins = round(minutes, 1)
+            text = label or f"{mins:g} minute timer"
+        elif action.get("at"):
+            due = _parse_when(str(action["at"]))[0]
+            text = str(action.get("text", "")).strip() or "Reminder"
+        else:
+            due = now + timedelta(minutes=float(action.get("in_minutes") or 0))
+            text = str(action.get("text", "")).strip() or "Reminder"
+    except (TypeError, ValueError):
+        raise ActionError("I couldn't work out when") from None
+    if due <= now:
+        raise ActionError("That time has already passed")
+    if due - now > timedelta(days=60):
+        raise ActionError("Reminders can be up to 60 days ahead")
+    reminders.add(due, text, "timer" if kind == "timer" else "reminder")
+    return ActionResult(f"{'Timer' if kind == 'timer' else 'Reminder'} set for {_clock(due)}")
 
 
 # ----- site search -----------------------------------------------------------

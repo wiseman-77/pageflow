@@ -895,8 +895,8 @@ def test_site_search_files_and_contacts() -> None:
     assert ranked[0].endswith("resume.pdf") and not any("node_modules" in p or ".cache" in p for p in ranked)
     assert rank_files(paths, ["resume"], "pdf") == [r"C:\Users\me\Downloads\resume.pdf"]
 
-    many = "ACTION [" + ",".join('{"action": "wait", "seconds": 1}' for _ in range(7)) + "]"
-    assert len(parse_actions(many)) == 4  # capped at MAX_STEPS
+    many = "ACTION [" + ",".join('{"action": "wait", "seconds": 1}' for _ in range(11)) + "]"
+    assert len(parse_actions(many)) == 8  # capped at MAX_STEPS
 
 
 def test_separate_ask_hotkey() -> None:
@@ -909,3 +909,322 @@ def test_separate_ask_hotkey() -> None:
     assert m._mode_keys["ask"] and m._mode_keys["ask"] != m._mode_keys["command"]
     m.update_config("ctrl+win", "hold", "ctrl+win+alt", "ctrl+win+alt")
     assert m._mode_keys["ask"] == set()  # same keys as commands are ignored
+
+
+def test_meetings_store_and_summary_helpers(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PAGEFLOW_DATA_DIR", str(tmp_path))
+    from pageflow import meetings
+    from pageflow.config import AppConfig
+    from pageflow.filetranscribe import build_file_prompt
+
+    raw = "Title: **Website launch plan**\n**Overview**\nWe planned it.\n**Key points**\n- one\n- two\n**Action items**\n- Asha: fix bug (by Friday)"
+    title, summary = meetings.split_title(raw)
+    assert title == "Website launch plan" and summary.startswith("**Overview**")
+    assert meetings.summary_markdown(summary) == (
+        "**Overview**\n\nWe planned it.\n\n**Key points**\n\n- one\n- two\n\n**Action items**\n\n- Asha: fix bug (by Friday)"
+    )
+    assert "**" not in meetings.plain_summary(summary)
+    assert meetings.split_title("- just bullets") == ("", "- just bullets")
+
+    m = meetings.new_meeting()
+    m.title, m.summary, m.transcript, m.duration_sec = title, summary, "hello", 61.0
+    m.save()
+    loaded = meetings.load_meetings()
+    assert [x.id for x in loaded] == [m.id] and loaded[0].title == title and loaded[0].done
+    assert "Transcript" in loaded[0].as_text() and "Action items" in loaded[0].as_text()
+    loaded[0].delete()
+    assert meetings.load_meetings() == []
+
+    prompt = build_file_prompt(AppConfig(), kind="meeting")
+    assert "Action items" in prompt and "Title:" in prompt
+    assert "Action items" not in build_file_prompt(AppConfig())
+
+
+def test_summary_file_readers(tmp_path) -> None:
+    import zipfile
+
+    from pageflow.filetranscribe import can_summarize, read_text_file
+
+    (tmp_path / "a.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nHi there.\n\n2\n00:00:03,500 --> 00:00:06,000\n<i>Sure.</i> Done.\n", encoding="utf-8")
+    assert read_text_file(tmp_path / "a.srt") == "Hi there.\nSure. Done."
+    (tmp_path / "a.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:02.000\n<v Asha>Launch is Friday.\n", encoding="utf-8")
+    assert read_text_file(tmp_path / "a.vtt") == "Asha: Launch is Friday."
+    (tmp_path / "a.html").write_text("<head><style>p{}</style></head><h1>Notes</h1><p>Budget &amp; ads</p><script>x()</script>", encoding="utf-8")
+    assert read_text_file(tmp_path / "a.html") == "Notes\nBudget & ads"
+    (tmp_path / "a.txt").write_bytes("Notes\nLaunch".encode("utf-16"))
+    assert read_text_file(tmp_path / "a.txt") == "Notes\nLaunch"
+    doc = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+        "<w:p><w:r><w:t>Agenda</w:t></w:r></w:p><w:p><w:r><w:t>Fix </w:t></w:r><w:r><w:t>bug</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    with zipfile.ZipFile(tmp_path / "a.docx", "w") as z:
+        z.writestr("word/document.xml", doc)
+    assert read_text_file(tmp_path / "a.docx") == "Agenda\nFix bug"
+    assert [can_summarize(x) for x in ("x.pdf", "x.MP3", "x.docx", "x.exe", "x.doc")] == [True, True, True, False, False]
+
+
+def test_speaking_timeline_and_you_label() -> None:
+    from pageflow.filetranscribe import meeting_context
+    from pageflow.meetings import find_you, label_you, speaking_timeline
+
+    # 0.1 s blocks: you speak 3 s, the call plays 4 s, you speak 2 s (with a little speaker leak).
+    mic = [0.05] * 30 + [0.01] * 40 + [0.05] * 20
+    call = [0.0] * 30 + [0.06] * 40 + [0.0] * 20
+    assert speaking_timeline(mic, call) == "0:00-0:03 You\n0:03-0:07 Others\n0:07-0:09 You"
+    tl = "0:00-0:06 You\n0:06-0:12 Others\n0:13-0:17 You\n0:18-0:31 Others\n0:32-0:37 You"
+    text = "Speaker 1: hi Asha\nAsha: sales up\nSpeaker 1: Rahul?\nRahul: fixed\nNeha: complaints\nSpeaker 1: thanks"
+    assert find_you(text, tl) == "Speaker 1"
+    new, summary = label_you(text, "- Speaker 1: send deck\n- Speaker 10: x", tl)
+    assert new.startswith("You: hi Asha") and "Asha: sales up" in new
+    assert summary == "- You: send deck\n- Speaker 10: x"
+    assert find_you("one voice only", tl) is None and label_you(text, "s", "") == (text, "s")
+    assert "Asha, Rahul" in meeting_context("Asha; Rahul ,") and meeting_context("  ") == ""
+
+
+def test_file_reply_either_order() -> None:
+    from pageflow.filetranscribe import SUMMARY_MARK, TRANSCRIPT_MARK, parse_file_reply
+
+    assert parse_file_reply(f"{SUMMARY_MARK}\n- a\n{TRANSCRIPT_MARK}\nhello") == ("hello", "- a")
+    assert parse_file_reply(f"{TRANSCRIPT_MARK}\nhello\n{SUMMARY_MARK}\n- a") == ("hello", "- a")
+    assert parse_file_reply("just text") == ("just text", "")
+
+
+def test_providers_keys_and_stt_flow(monkeypatch) -> None:
+    from pageflow import providers, transcriber
+    from pageflow.config import AppConfig
+
+    assert [p.id for p in providers.PROVIDERS][:2] == ["gemini", "openai"]
+    assert providers.get("nope").id == "gemini" and providers.get("elevenlabs").speech_only
+    assert 'fill="#FA520F"' in providers.logo_svg(providers.get("mistral"), "#fff")
+    assert ">G</text>" in providers.logo_svg(providers.get("groq"), "#fff")
+    assert providers.get("elevenlabs").headers("k") == {"xi-api-key": "k"}
+
+    cfg = AppConfig(provider="groq", provider_keys={"groq": " gsk "})
+    assert cfg.active_api_key() == "gsk" and cfg.active_model() == "llama-3.3-70b-versatile"
+    cfg.provider_models["groq"] = "llama-3.1-8b-instant"
+    assert cfg.active_model() == "llama-3.1-8b-instant"
+
+    calls = []
+    monkeypatch.setattr(transcriber, "_stt", lambda *a: "um hello world")
+    monkeypatch.setattr(transcriber, "_chat", lambda p, k, m, s, u, t, l: calls.append(u) or "Hello world.")
+    res = transcriber.transcribe_audio(b"wav", cfg)
+    assert res.text == "Hello world." and calls == ["um hello world"] and res.model.startswith("whisper")
+
+    def fail(*a):
+        raise transcriber.TranscriptionError("down")
+    monkeypatch.setattr(transcriber, "_chat", fail)
+    assert transcriber.transcribe_audio(b"wav", cfg).text == "um hello world"  # raw kept when cleanup fails
+
+    assert transcriber._error_detail({"detail": "Invalid API Key"}) == "Invalid API Key"
+    assert transcriber._error_detail({"error": {"message": "bad"}}) == "bad"
+
+
+def test_silence_is_not_sent(monkeypatch) -> None:
+    import numpy as np
+    import pytest
+
+    from pageflow import filetranscribe
+    from pageflow.audio import speech_seconds
+    from pageflow.config import AppConfig
+
+    sr = 16000
+    rng = np.random.default_rng(0)
+    hiss = rng.normal(0, 0.002, 4 * sr).astype(np.float32)
+    assert speech_seconds(np.zeros(4 * sr, np.float32)) == 0.0
+    assert speech_seconds(hiss) < 0.1
+    assert speech_seconds(rng.normal(0, 0.02, 4 * sr).astype(np.float32)) < 0.1  # steady fan
+    t = np.arange(sr) / sr
+    voice = hiss.copy()
+    voice[sr : 2 * sr] += (0.05 * np.sin(2 * np.pi * 180 * t)).astype(np.float32)
+    assert 0.9 < speech_seconds(voice) < 1.1
+    assert speech_seconds((hiss * 32768).astype(np.int16)) < 0.1  # int16 input
+
+    monkeypatch.setattr(filetranscribe, "load_audio", lambda p: hiss)
+    with pytest.raises(filetranscribe.TranscriptionError, match="No speech"):
+        filetranscribe.transcribe_file("x.wav", AppConfig(), lambda m: None, kind="meeting")
+
+
+def test_no_no_no_restarts_dictation() -> None:
+    from pageflow.transcriber import apply_restart
+
+    assert apply_restart("Meet on Monday. No, no, no. Meet on Tuesday at six.") == ("Meet on Tuesday at six.", True)
+    assert apply_restart("a no no no b no no no no c") == ("C", True)
+    assert apply_restart("kal milte hain nahi nahi nahi parso milte hain") == ("Parso milte hain", True)
+    assert apply_restart("hello no no no") == ("", True)
+    assert apply_restart("No no, that's fine.") == ("No no, that's fine.", False)  # two is normal speech
+    assert apply_restart("I know no one, nobody, nothing.") == ("I know no one, nobody, nothing.", False)
+
+
+def test_maths_in_live_text() -> None:
+    from pageflow.config import AppConfig
+    from pageflow.transcriber import live_text_needs_cleanup, tidy_maths
+
+    assert tidy_maths("x^2 + 5x + 2x^2 = 0.") == "x² + 5x + 2x² = 0."
+    assert tidy_maths("(a+b)^3 and e^(x+1) and 2^10") == "(a+b)³ and e^(x+1) and 2¹⁰"
+    cfg = AppConfig(language_mode="english")
+    assert live_text_needs_cleanup("x squared plus five x equals zero", cfg)
+    assert live_text_needs_cleanup("x^2 + 2x + 3x^2 - 5x.", cfg)
+    assert not live_text_needs_cleanup("I will call you after lunch.", cfg)
+
+
+def test_new_pc_actions(monkeypatch, tmp_path) -> None:
+    from datetime import datetime, timedelta
+
+    from pageflow import actions, reminders
+    from pageflow.transcriber import build_assistant_prompt
+
+    assert actions.parse_emails("Asha: +91 98765 43210, asha@gmail.com\nRahul: 99\nBob: b@x.co") == {
+        "asha": "asha@gmail.com", "bob": "b@x.co"}
+    url = actions.calendar_event_url({"title": "Lunch with Asha", "start": "2026-12-15T13:00", "location": "Cafe"})
+    assert "action=TEMPLATE" in url and "dates=20261215T130000/20261215T140000" in url and "text=Lunch%20with%20Asha" in url
+    assert "dates=20261215/20261216" in actions.calendar_event_url({"title": "Holiday", "start": "2026-12-15"})
+
+    monkeypatch.setenv("PAGEFLOW_DATA_DIR", str(tmp_path))
+    reminders.reset_cache()
+    r = actions.run_action({"action": "reminder", "text": "call mom", "in_minutes": 20})
+    assert r.message.startswith("Reminder set for")
+    actions.run_action({"action": "timer", "minutes": 5})
+    assert len(reminders.pending()) == 2 and reminders.pop_due() == []
+    due = reminders.pop_due(datetime.now() + timedelta(minutes=6))
+    assert [d.kind for d in due] == ["timer"] and len(reminders.pending()) == 1
+    reminders.reset_cache()
+    assert len(reminders.pending()) == 1  # kept on disk
+    assert "1 reminder" in actions.run_action({"action": "list_reminders"}).message
+    assert actions.run_action({"action": "cancel_reminders"}).message == "Cancelled 1 reminder(s)"
+    import pytest
+    with pytest.raises(actions.ActionError):
+        actions.run_action({"action": "reminder", "text": "x", "at": "2001-01-01T10:00"})
+    reminders.reset_cache()
+
+    prompt = build_assistant_prompt("", "Start work: open gmail.com, open Slack")
+    assert "Start work: open gmail.com" in prompt and "Current local date and time" in prompt
+    assert '"email_draft"' in prompt and '"window"' in prompt
+
+
+def test_routine_rows_round_trip() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from pageflow.dashboard import RoutineList
+
+    QApplication.instance() or QApplication([])
+    text = "yono sbi : yonobusiness.sbi.bank.in/yonobusinesslogin\nnetflix:https://www.netflix.com/browse\nhttps://x.com"
+    rows = RoutineList.parse(text)
+    assert rows == [(["yono sbi"], "yonobusiness.sbi.bank.in/yonobusinesslogin"), (["netflix"], "https://www.netflix.com/browse")]
+    lst = RoutineList()
+    lst.set_text(text)
+    lst._rows[0].chips._add("yono")
+    lst._rows[0].chips._add("YONO")  # duplicate ignored
+    lst._rows[1].chips.edit.setText("movies")  # typed but Enter not pressed yet: still kept
+    assert lst.text() == (
+        "yono sbi | yono: yonobusiness.sbi.bank.in/yonobusinesslogin\nnetflix | movies: https://www.netflix.com/browse"
+    )
+    assert RoutineList.parse(lst.text())[0] == (["yono sbi", "yono"], "yonobusiness.sbi.bank.in/yonobusinesslogin")
+
+
+def test_contact_rows_round_trip() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from pageflow.actions import parse_contacts, parse_emails
+    from pageflow.dashboard import ContactList
+
+    QApplication.instance() or QApplication([])
+    text = "Asha: +91 98765 43210, asha@gmail.com\nRahul: rahul@example.com\nMom = +91 91234 56789"
+    assert ContactList.parse(text) == [
+        ("Asha", "+91 98765 43210", "asha@gmail.com"), ("Rahul", "", "rahul@example.com"), ("Mom", "+91 91234 56789", "")]
+    lst = ContactList()
+    lst.set_text(text)
+    lst._rows[1].number.setText("99887 66554")
+    saved = lst.text()
+    assert parse_contacts(saved)["rahul"] == "9988766554" and parse_emails(saved)["rahul"] == "rahul@example.com"
+    assert parse_contacts(saved)["mom"] == "919123456789" and parse_emails(saved)["asha"] == "asha@gmail.com"
+
+
+def test_composio_plan_and_safety() -> None:
+    from pageflow import composio
+
+    send = composio.Tool("GMAIL_SEND_EMAIL", "Send an email", {"properties": {"recipient_email": {}}})
+    fetch = composio.Tool("GMAIL_FETCH_EMAILS", "Fetch emails")
+    assert fetch.read_only and not send.read_only
+    assert composio.Tool("SLACK_LIST_CHANNELS").read_only
+    assert composio.Tool("NOTION_CREATE_PAGE", tags=["readOnlyHint"]).read_only
+    assert composio.Tool("STRIPE_CREATE_PAYMENT_INTENT").blocked and not send.blocked
+    raw = 'Here: {"tool": "GMAIL_SEND_EMAIL", "arguments": {"recipient_email": "r@x.com", "body": "Hi"}, "summary": "Send to r@x.com"}'
+    plan = composio.parse_plan(raw, [send, fetch])
+    assert isinstance(plan, composio.PlannedCall) and plan.tool is send and plan.arguments["body"] == "Hi"
+    assert "Send to r@x.com" in composio.describe(plan) and "Recipient email: r@x.com" in composio.describe(plan)
+    assert composio.parse_plan('{"ask": "Which channel?"}', [send]) == "Which channel?"
+    try:
+        composio.parse_plan('{"tool": "MADE_UP", "arguments": {}}', [send])
+        raise AssertionError("unknown tool accepted")
+    except composio.ComposioError:
+        pass
+    try:
+        composio.execute("k", "u", composio.Tool("PAYPAL_SEND_PAYOUT"), {})
+        raise AssertionError("payment ran")
+    except composio.ComposioError as exc:
+        assert "payments" in str(exc)
+
+
+def test_app_task_prompt_only_with_key() -> None:
+    from pageflow.config import AppConfig
+    from pageflow.transcriber import _apps, build_assistant_prompt
+
+    cfg = AppConfig(composio_apps="gmail,slack")
+    assert _apps(cfg) == ""
+    cfg.composio_api_key = "ak_test"
+    assert "app_task" in build_assistant_prompt("", "", _apps(cfg)) and "gmail,slack" in build_assistant_prompt("", "", _apps(cfg))
+    assert "app_task" not in build_assistant_prompt("", "", "")
+
+
+def test_drafts_route_to_connected_apps() -> None:
+    from pageflow.app import route_to_apps
+    from pageflow.config import AppConfig
+
+    steps = [{"action": "email_draft", "to": "Rahul", "subject": "Late", "body": "Ten minutes late"},
+             {"action": "calendar_event", "title": "Lunch", "start": "2026-12-15T13:00"},
+             {"action": "open_url", "url": "https://x.com"}]
+    assert route_to_apps(steps, AppConfig(composio_apps="gmail")) == steps  # no key: unchanged
+    out = route_to_apps(steps, AppConfig(composio_api_key="k", composio_apps="gmail"))
+    assert out[0]["action"] == "app_task" and out[0]["app"] == "gmail" and "Rahul" in out[0]["task"]
+    assert out[1]["action"] == "calendar_event" and out[2]["action"] == "open_url"
+
+
+def test_unconnected_app_offers_connect(monkeypatch) -> None:
+    from pageflow import app as app_mod, composio
+    from pageflow.config import AppConfig
+    from pageflow.transcriber import AssistantReply, _apps
+
+    cfg = AppConfig(composio_api_key="k", composio_user_id="u", composio_apps="gmail")
+    assert _apps(AppConfig(composio_api_key="k")) == "none yet"
+    checks = []
+    monkeypatch.setattr(composio, "connected_apps", lambda k, u: checks.append(1) or ["gmail"])
+    monkeypatch.setattr(composio, "find_tools", lambda *a, **k: (_ for _ in ()).throw(AssertionError("searched")))
+    reply = AssistantReply("action")
+    app_mod.plan_app_tasks([{"action": "app_task", "app": "Google Calendar", "task": "add lunch at 1"}], cfg, reply)
+    assert reply.connect_app == "googlecalendar" and "Google Calendar is not connected" in reply.answer_popup
+    assert checks == [1] and not reply.pending  # re-checked once with Composio, nothing run
+
+
+def test_rescue_cant_access_answer() -> None:
+    from pageflow.composio import rescue_answer
+
+    got = rescue_answer("What are my latest emails?", "PageFlow cannot check your emails directly yet.")
+    assert got == {"action": "app_task", "app": "gmail", "task": "What are my latest emails?"}
+    assert rescue_answer("Am I free tomorrow?", "I don't have access to your calendar.")["app"] == "googlecalendar"
+    assert rescue_answer("What is the capital of France?", "I cannot be sure, but Paris.") is None
+    assert rescue_answer("What are my latest emails?", "You have 3 new emails.") is None
+
+
+def test_app_logos_bundled_and_render() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from pageflow import composio
+    from pageflow.ui_icons import app_logo_pixmap
+
+    QApplication.instance() or QApplication([])
+    for slug, _c, _w in composio.POPULAR:
+        data = composio.logo_bytes(slug)
+        assert data, slug
+        pix = app_logo_pixmap(data, 24, 2.0)
+        assert pix is not None and not pix.toImage().isNull(), slug
