@@ -360,6 +360,15 @@ def copy_selected_text(timeout: float = 0.3) -> tuple[str, str | None]:
         previous: str | None = pyperclip.paste()
     except Exception:
         previous = None
+    # First ask the app itself (UI Automation): no keystroke, no clipboard, no waiting.
+    try:
+        from .uia import selected_text
+
+        direct = selected_text()
+    except Exception:
+        direct = None
+    if direct is not None:
+        return direct, previous
     if foreground_window_class() in _TERMINAL_CLASSES:
         return "", previous
     wait_for_modifiers_released()

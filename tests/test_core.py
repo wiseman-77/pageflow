@@ -1464,3 +1464,189 @@ def test_tour_targets_resolve(qtbot=None) -> None:
         assert w._tour_target(step) is not None, step.target
     w.deleteLater()
     app.processEvents()
+
+
+def test_memory_store_and_rules() -> None:
+    from pageflow import memory
+
+    memory.clear()
+    assert memory.add("rahul is my manager.") == "Rahul is my manager"
+    assert memory.add("Rahul is my manager") == "Rahul is my manager"  # duplicate replaced, not added
+    assert memory.add("My card number is 4111111111111111") == ""
+    assert memory.add("My password is hunter2") == ""
+    memory.add("I live in Pune", "auto")
+    assert [f["text"] for f in memory.load()] == ["Rahul is my manager", "I live in Pune"]
+    assert "- Rahul is my manager" in memory.prompt_block()
+    assert memory.forget("Pune") == ["I live in Pune"]
+    memory.clear()
+    assert memory.load() == [] and memory.prompt_block() == ""
+
+
+def test_memory_lines_and_streamed_answers() -> None:
+    from pageflow.transcriber import parse_assistant_reply, partial_answer, take_memory_lines
+
+    raw = "ANSWER\nQ: Who is Rahul?\n\nYour manager.\nREMEMBER: Rahul is the user's manager"
+    assert take_memory_lines(raw) == ("ANSWER\nQ: Who is Rahul?\n\nYour manager.", ["Rahul is the user's manager"])
+    reply = parse_assistant_reply(raw, False)
+    assert reply.kind == "answer" and reply.text == "Your manager." and reply.learned == ["Rahul is the user's manager"]
+    acted = parse_assistant_reply('ACTION {"action": "open_app", "name": "Notepad"}\nREMEMBER: I use Notepad', False)
+    assert acted.kind == "action" and acted.learned == ["I use Notepad"]
+    assert partial_answer("ANSW") is None
+    assert partial_answer("ANSWER\nQ: Hi") is None
+    assert partial_answer("ANSWER\nQ: Hi?\n\nHello th") == ("Hi?", "Hello th")
+    assert partial_answer("ANSWER\nQ: Hi?\n\nHello.\nREM") == ("Hi?", "Hello.")
+    assert partial_answer("TEXT\nDear Neha") is None
+    assert partial_answer("TEXT\nDear Neha,\nthanks", as_answer=True) == ("", "Dear Neha,\nthanks")
+
+
+def test_memory_reaches_assistant_prompt() -> None:
+    from pageflow import memory
+    from pageflow.transcriber import build_assistant_prompt
+
+    memory.clear()
+    memory.add("Meera runs the Pune office")
+    assert "- Meera runs the Pune office" in build_assistant_prompt(memory_on=True)
+    assert "REMEMBER:" in build_assistant_prompt(memory_on=True)
+    assert "Meera runs the Pune office" not in build_assistant_prompt(memory_on=False)
+    memory.clear()
+
+
+def test_reply_keyword_on_same_line_and_first_person_facts() -> None:
+    from pageflow import memory
+    from pageflow.transcriber import parse_assistant_reply, partial_answer
+
+    r = parse_assistant_reply("ANSWER Q: What do you know?\n\nRahul is your manager.", False)
+    assert r.kind == "answer" and r.question == "What do you know?" and r.text == "Rahul is your manager."
+    assert partial_answer("ANSWER Q: Hi?\n\nHello") == ("Hi?", "Hello")
+    assert memory.clean_fact("Rahul is the user's manager") == "Rahul is my manager"
+    assert memory.clean_fact("The user is a doctor") == "I am a doctor"
+
+
+def test_streamed_answer_reveals_word_by_word() -> None:
+    import time
+
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+
+    from pageflow.ask_popup import AnswerPopup
+
+    app = QApplication.instance() or QApplication([])
+    popup = AnswerPopup()
+    near = QRect(100, 100, 120, 36)
+    full = "One two three four five six seven eight nine ten. **Bold** end."
+    popup.stream_answer("Q?", full[:20], near)
+    popup.finish_answer("Q?", full, near)
+    assert popup.plain_answer() == "One two three four five six seven eight nine ten. Bold end."
+    assert popup._shown < len(popup._tokens)  # not all at once
+    end = time.time() + 5
+    while popup._reveal.isActive() and time.time() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    assert not popup._reveal.isActive()
+    assert popup.answer.toPlainText().strip() == popup.plain_answer()
+    popup.hide()
+
+
+def test_streaming_reads_gemini_and_openai_events(monkeypatch) -> None:
+    import json
+
+    import httpx
+
+    from pageflow import transcriber as T
+
+    gemini_body = (
+        'data: {"candidates": [{"content": {"parts": [{"text": "Hel"}]}}]}\n\n'
+        'data: {"candidates": [{"content": {"parts": [{"text": "lo there"}]}}]}\n\n'
+    )
+    openai_body = (
+        ": OPENROUTER PROCESSING\n\n"
+        'data: {"choices": [{"delta": {"role": "assistant"}}]}\n\n'
+        'data: {"choices": [{"delta": {"content": "Hi "}}]}\n\n'
+        'data: {"choices": [{"delta": {"content": "you"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen[str(request.url)] = body
+        text = gemini_body if "streamGenerateContent" in str(request.url) else openai_body
+        return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(T, "_client", lambda: client)
+    parts: list[str] = []
+    url = T.GEMINI_URL.format(model="m")
+    assert T._post_text(url, {}, {}, "Gemini", 5, parts.append, gemini=True) == "Hello there"
+    assert parts == ["Hel", "Hello there"]
+    parts.clear()
+    assert T._post_text("https://x/chat", {"model": "m"}, {}, "Openrouter", 5, parts.append, gemini=False) == "Hi you"
+    assert parts == ["Hi ", "Hi you"]
+    assert seen["https://x/chat"]["stream"] is True
+
+
+def test_follow_up_history_reaches_the_model() -> None:
+    from pageflow.transcriber import build_gemini_assistant_payload, history_messages, history_text
+
+    hist = [("What is the capital of France?", "Paris.")]
+    payload = build_gemini_assistant_payload(b"RIFF", "", history=hist)
+    roles = [c["role"] for c in payload["contents"]]
+    assert roles == ["user", "model", "user"]
+    assert "Paris." in payload["contents"][1]["parts"][0]["text"]
+    assert "follow-up" in payload["contents"][2]["parts"][-1]["text"]
+    assert [m["role"] for m in history_messages(hist)] == ["user", "assistant"]
+    assert "You answered: Paris." in history_text(hist)
+    assert history_text([]) == ""
+    single = build_gemini_assistant_payload(b"RIFF", "")
+    assert len(single["contents"]) == 1
+
+
+def test_remembered_names_join_dictation_vocabulary() -> None:
+    from pageflow import memory
+
+    facts = [
+        {"text": "Priya is my sister"},
+        {"text": "I work at Acme in Pune"},
+        {"text": "Always sign emails as Sam"},
+        {"text": "Rahul's team meets on Monday"},
+    ]
+    assert memory.names(facts) == ["Priya", "Acme", "Pune", "Sam", "Rahul"]
+    memory.clear()
+    memory.add("Priya is my sister")
+    assert memory.with_names("PageFlow, priya") == "PageFlow, priya"
+    assert memory.with_names("PageFlow") == "PageFlow, Priya"
+    assert memory.with_names("") == "Priya"
+    memory.clear()
+
+
+def test_answer_label_is_dropped() -> None:
+    from pageflow.transcriber import parse_assistant_reply
+
+    r = parse_assistant_reply("ANSWER\nQ: How long is a leap year?\nA: 366 days.", False)
+    assert r.question == "How long is a leap year?" and r.text == "366 days."
+
+
+def test_screen_reply_points_at_listed_controls() -> None:
+    from pageflow import screen
+    from pageflow.uia import Control
+
+    controls = [
+        Control("button", "Save", (1100, 300, 1180, 330), True),
+        Control("button", "Export PDF", (1200, 300, 1300, 330), True),
+        Control("text", "Far away", (9000, 9000, 9100, 9050), False),  # outside the picture
+    ]
+    shot = screen.Shot(b"jpg", 1000, 200, 1000, 500, 800, 400, controls)
+    assert shot.scale == 0.8
+    text = screen.controls_text(shot)
+    assert '#2 button "Export PDF" 160,80,240,104' in text and "Far away" not in text
+    r = screen.parse_reply('It is in the toolbar.\nPOINT: #2 | Export', shot)
+    assert r.answer == "It is in the toolbar." and r.point == (1200, 300, 1300, 330) and r.label == "Export"
+    r = screen.parse_reply("Here.\nPOINT: 400,200", shot)
+    assert r.point is not None and r.point[0] < 1500 < r.point[2] and r.point[1] < 450 < r.point[3]
+    g = screen.parse_reply("GUIDE: make text bold\nSTEP: Click **Format**.\nPOINT: #1 | Format", shot)
+    assert (g.goal, g.step, g.point) == ("make text bold", "Click **Format**.", (1100, 300, 1180, 330))
+    assert screen.parse_reply("DONE: All set!", shot).done == "All set!"
+    assert screen.parse_reply("POINT: #9", shot).point is None
+    assert screen.visible_text("The answer.\nPOI") == "The answer."
+    assert screen.visible_text("The answer.\nPOINT: #2 | Export") == "The answer."
+    assert screen.is_guide("GUIDE: x\nSTEP: y") and not screen.is_guide("It is here.")

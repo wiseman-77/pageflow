@@ -103,12 +103,25 @@ ACTION_HELP = """PC actions you can run (instead of answering):
 - {"action": "timer", "minutes": <number>, "label": "<optional>"}
 - {"action": "list_reminders"}
 - {"action": "cancel_reminders"}
+- {"action": "remember", "fact": "<the fact in the user's own words, first person, e.g. Rahul is my manager>"}
+  (when the user asks you to remember something: "remember that ...", "note that my ...")
+- {"action": "forget", "fact": "<what to forget>"}  ("forget that ...", "forget what I said about ...")
+- {"action": "show_memory"}  ("what do you know about me", "what do you remember")
 - {"action": "briefing"}
   (the user's day: "what's my day", "brief me", "what's on today", "good morning, what do I have")
-- {"action": "look_at_screen", "question": "<the user's question, cleaned up>"}
+- {"action": "look_at_screen", "question": "<the user's question, cleaned up>", "whole_screen": true | false, "guide": true | false}
   (when the question is about what is on their screen or in the window in front: "what does this error
-  mean", "summarize this page", "what am I looking at", "is this correct", "translate what's on screen".
-  PageFlow looks at the window and answers. Not when the question is about selected text)
+  mean", "summarize this page", "what am I looking at", "is this correct", "translate what's on screen",
+  "where is the export button", "what should I click", "how do I add a column here", "guide me through
+  this", "show me how to change the font". PageFlow looks at the window, answers, points at the right
+  button, and can guide the user step by step. whole_screen true only when the question is about more
+  than the window in front ("my screen", "these two windows"). guide true when the user wants to be
+  taken through doing something that needs several clicks: "how do I ...", "walk me through ...",
+  "guide me", "show me how to ...". The user asks while working in an app, so a "how do I" question
+  about using software (make text bold, add a column, change a setting, export a file, find a menu)
+  means that app: use look_at_screen with guide true, not a general answer. A general knowledge
+  question ("how do I cook rice", "how do vaccines work") is answered as usual. Not when the question
+  is about selected text)
 For a request with several steps, reply with a JSON list of up to 8 actions, for example
 "open Notepad and write a poem about rain":
 ACTION [{"action": "open_app", "name": "Notepad"}, {"action": "wait", "seconds": 2}, {"action": "type_text", "text": "<the poem>"}]"""

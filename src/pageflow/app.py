@@ -17,7 +17,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .audio import AudioRecorder
 from .config import AppConfig, HistoryEntry, HistoryStore, LanguageMode
-from . import actions, appstyle, briefing, calldetect, composio, edits, reminders, snippets, uia
+from . import actions, appstyle, briefing, calldetect, composio, edits, memory, reminders, screen, snippets, uia
+from .pointer import Pointer
 from .learning import learned_terms
 from .ask_popup import AnswerPopup
 from .dashboard import DashboardWindow
@@ -35,6 +36,8 @@ from .transcriber import (
     prewarm,
     AssistantReply,
     ask_model_image,
+    partial_answer,
+    history_text,
     ask_model,
     run_voice_assistant,
     transcribe_audio,
@@ -134,11 +137,19 @@ class CommandWorker(QThread):
 
     succeeded = Signal(object, float, bool, object)  # AssistantReply, duration, had selection, previous clipboard
     failed = Signal(str, object)  # message, previous clipboard
+    partial = Signal(str, str)  # question, the answer so far (shown while it streams in)
 
     def __init__(
-        self, wav_bytes: bytes, duration_sec: float, config: AppConfig, ask_only: bool = False, window: int = 0
+        self,
+        wav_bytes: bytes,
+        duration_sec: float,
+        config: AppConfig,
+        ask_only: bool = False,
+        window: int = 0,
+        history: list[tuple[str, str]] | None = None,
     ) -> None:
         super().__init__()
+        self.history = history or []  # earlier questions and answers while the popup is open
         self.window = window  # the window in front when the shortcut was pressed (for "look at my screen")
         self.wav_bytes = wav_bytes
         self.duration_sec = duration_sec
@@ -150,9 +161,24 @@ class CommandWorker(QThread):
         previous: str | None = None
         try:
             selected, previous = copy_selected_text()
-            reply = run_voice_assistant(self.wav_bytes, selected, self.config)
+            reply = run_voice_assistant(
+                self.wav_bytes, selected, self.config, on_partial=self._on_partial, history=self.history
+            )
             if self.ask_only and reply.kind == "text":
                 reply.kind = "answer"
+            if self.config.memory_enabled:
+                for fact in reply.learned:
+                    stored = memory.add(fact, "auto")
+                    if stored:
+                        reply.remembered.append(stored)
+            mem_steps = [s for s in reply.actions or [] if s.get("action") in ("remember", "forget", "show_memory")]
+            if reply.kind == "action" and mem_steps:
+                for step in mem_steps:
+                    self._memory_step(step, reply)
+                reply.actions = [s for s in reply.actions if s not in mem_steps]
+                if not reply.actions:
+                    self.succeeded.emit(reply, self.duration_sec, bool(selected.strip()), previous)
+                    return
             if reply.kind == "answer" and self.config.composio_api_key.strip():
                 rescued = composio.rescue_answer(reply.question, reply.text)
                 if rescued:
@@ -183,19 +209,102 @@ class CommandWorker(QThread):
             self.failed.emit(f"Unexpected error: {exc}", previous)
 
 
+    _last_partial = 0.0
+
+    def _on_partial(self, raw: str) -> None:
+        """Pass the answer on as it streams in, at most about 20 times a second."""
+        now = time.monotonic()
+        if now - self._last_partial < 0.05:
+            return
+        shown = partial_answer(raw, as_answer=self.ask_only)
+        if shown is not None:
+            self._last_partial = now
+            self.partial.emit(*shown)
+
+    def _emit_partial(self, question: str, text: str) -> None:
+        """A plain answer streaming in (the briefing, a question about the screen)."""
+        now = time.monotonic()
+        if now - self._last_partial >= 0.05 and text.strip():
+            self._last_partial = now
+            self.partial.emit(question, text.strip())
+
+    def _memory_step(self, step: dict, reply: AssistantReply) -> None:
+        """Remember, forget, or show what PageFlow remembers about the user."""
+        kind, fact = step.get("action"), str(step.get("fact") or "").strip()
+        if kind == "show_memory":
+            facts = memory.load()
+            reply.question = "What I remember about you"
+            reply.answer_popup = (
+                "\n".join(f"- {f['text']}" for f in facts)
+                if facts
+                else "Nothing yet. Say \u201cremember that ...\u201d and I\u2019ll keep it in mind."
+            )
+            if not self.config.memory_enabled:
+                reply.answer_popup += "\n\n*Memory is turned off on the Ask & Control page.*"
+            return
+        if not self.config.memory_enabled:
+            reply.question = "Memory is off"
+            reply.answer_popup = "Turn on **Remember things about me** on the Ask & Control page first."
+            return
+        if kind == "remember":
+            stored = memory.add(fact, "you")
+            if stored:
+                reply.remembered.append(stored)
+                reply.text = "Remembered: " + stored[:40]
+            else:
+                reply.question = "Not saved"
+                reply.answer_popup = "I don\u2019t keep passwords, card or account numbers, or other private details."
+            return
+        removed = memory.forget(fact)
+        if removed:
+            reply.text = "Forgotten"
+            reply.remembered = []
+            reply.question = "Forgotten"
+            reply.answer_popup = "\n".join(f"- ~~{t}~~" for t in removed)
+        else:
+            reply.question = "Nothing to forget"
+            reply.answer_popup = f"I don\u2019t remember anything about \u201c{fact}\u201d."
+
     def _special(self, step: dict, reply: AssistantReply) -> None:
         """The daily briefing and questions about the screen."""
         if step.get("action") == "briefing":
             data = briefing.collect(self.config)
-            reply.answer_popup = ask_model(self.config, briefing.BRIEFING_PROMPT, briefing.briefing_input(data), 60.0)
+            reply.answer_popup = ask_model(
+                self.config, briefing.BRIEFING_PROMPT, briefing.briefing_input(data), 60.0,
+                on_text=lambda text: self._emit_partial("Your day", text),
+            )
             reply.question, reply.text, reply.speak = "Your day", "Your day", True
             return
         question = str(step.get("question") or reply.question or "What is on my screen?").strip()
-        jpeg = briefing.capture_window(self.window)
-        if not jpeg:
+        whole = bool(step.get("whole_screen"))
+        shot = screen.capture(self.window, whole_screen=whole)
+        if shot is None:
             raise actions.ActionError("Could not see the window. Click it and ask again.")
-        reply.answer_popup = ask_model_image(self.config, briefing.SCREEN_PROMPT, question, jpeg)
-        reply.question, reply.text = question, "Answered"
+
+        def on_text(raw: str) -> None:
+            if not screen.is_guide(raw):  # a guide shows on screen, not in the popup
+                self._emit_partial(question, screen.visible_text(raw))
+
+        if step.get("guide"):
+            # Taken through it step by step: ask for the first step only.
+            raw = ask_model_image(self.config, screen.GUIDE_PROMPT, screen.guide_input(question, [], shot), shot.jpeg)
+            found = screen.parse_reply(raw, shot)
+            if not found.done:
+                found.goal = found.goal or question
+                if not found.step and found.answer:
+                    found.step = found.answer.splitlines()[0]
+        else:
+            raw = ask_model_image(
+                self.config, screen.SCREEN_PROMPT, screen.question_input(question, shot, history_text(self.history)),
+                shot.jpeg, on_text=on_text,
+            )
+            found = screen.parse_reply(raw, shot)
+        if found.done and not found.goal:
+            found.answer = found.done  # already there: nothing to guide
+        reply.screen = found
+        reply.answer_popup = found.answer if not found.goal else ""
+        reply.question = question
+        reply.text = "Guiding" if found.goal else "Answered"
 
 
 APP_ANSWER_PROMPT = (
@@ -431,6 +540,11 @@ class PageFlowController(QObject):
             on_ask_toggle=self._sig_ask_toggle.emit,
         )
         self.answer_popup = AnswerPopup()
+        # Pointing at things on screen, and step-by-step guides.
+        self.pointer = Pointer()
+        self.pointer.advance.connect(self._guide_next)
+        self.pointer.cancelled.connect(self._guide_stop)
+        self._guide: dict | None = None
         self.answer_popup.insert_requested.connect(self._insert_answer)
         self.answer_popup.copy_requested.connect(self._copy_answer)
         self.answer_popup.approve_requested.connect(self._run_approved)
@@ -785,16 +899,29 @@ class PageFlowController(QObject):
         self.pill.set_state("processing")
         if self._mode in ("command", "ask"):
             ask_only, self._mode = self._mode == "ask", "dictation"
+            # While an answer is still open, the next question can follow up on it.
+            if not self.answer_popup.isVisible() or self.answer_popup.waiting_for_user():
+                self._conversation = []
             command = CommandWorker(
-                wav_bytes, duration, self.config, ask_only=ask_only, window=getattr(self, "_front_window", 0)
+                wav_bytes, duration, self.config, ask_only=ask_only, window=getattr(self, "_front_window", 0),
+                history=list(self._conversation),
             )
             command.succeeded.connect(self._on_command_success)
+            command.partial.connect(self._on_command_partial)
             command.failed.connect(self._on_command_error)
             command.finished.connect(lambda w=command: self._release_worker(w))
             self._workers.add(command)
             command.start()
             return
         config = self.config
+        if config.memory_enabled:
+            # Remembered names (Priya, Acme) are spelled right in dictation too.
+            try:
+                vocab = memory.with_names(config.custom_vocabulary)
+            except Exception:
+                vocab = config.custom_vocabulary
+            if vocab != config.custom_vocabulary:
+                config = dataclasses.replace(config, custom_vocabulary=vocab)
         style = self._dictation_style
         # With a live transcript, a casual style is done locally (appstyle.finish), not by another model call.
         if style and not (live is not None and style in appstyle.LOCAL_STYLES):
@@ -1064,8 +1191,99 @@ class PageFlowController(QObject):
         self._workers.add(reader)
         reader.start()
 
+    def _on_command_partial(self, question: str, answer: str) -> None:
+        """An answer arriving word by word: show it straight away and keep it growing."""
+        if getattr(self.pill, "_state", "") != "done":
+            self.pill.set_state("done", "Answering")
+        self.answer_popup.stream_answer(question, answer, self.pill.geometry())
+
+    _conversation: list[tuple[str, str]] = []
+
+    # Step-by-step guides: ring the next thing to click, wait for the click, look again.
+
+    MAX_GUIDE_STEPS = 15
+
+    def _guide_start(self, found: "screen.ScreenReply") -> None:
+        self._guide = {"goal": found.goal, "done": [], "step": found.step, "busy": False, "n": 1}
+        if not found.step:
+            self._guide_next()  # the model named the goal only: look again for the first step
+            return
+        self.pointer.step(1, found.step, found.point, found.goal)
+
+    def _guide_next(self) -> None:
+        g = self._guide
+        if g is None or g["busy"]:
+            return
+        if g["step"]:
+            g["done"].append(g["step"])
+        g["n"] = len(g["done"]) + 1
+        if g["n"] > self.MAX_GUIDE_STEPS:
+            self.pointer.finish("Stopping here: that was a lot of steps. Ask again to carry on.")
+            self._guide = None
+            return
+        g["busy"] = True
+        self.pointer.busy(g["n"])
+        # Give the app a moment to react to the click before looking again.
+        QTimer.singleShot(700, self._guide_look)
+
+    def _guide_look(self) -> None:
+        g = self._guide
+        if g is None:
+            return
+        config, goal, done = self.config, g["goal"], list(g["done"])
+
+        def work():
+            try:
+                shot = screen.capture(uia.foreground_window())
+                if shot is None:
+                    return "Could not see the window. Click it and ask again."
+                raw = ask_model_image(config, screen.GUIDE_PROMPT, screen.guide_input(goal, done, shot), shot.jpeg)
+                return screen.parse_reply(raw, shot)
+            except Exception as exc:  # shown in the card
+                return str(exc)[:160] or "Something went wrong."
+
+        worker = FnThread(work)
+        worker.done.connect(lambda result, token=g: self._guide_result(result, token))
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _guide_result(self, result: object, token: dict) -> None:
+        g = self._guide
+        if g is None or g is not token:
+            return  # stopped meanwhile
+        g["busy"] = False
+        if isinstance(result, str) or result is None:
+            self.pointer.finish(result or "Something went wrong.")
+            self._guide = None
+            return
+        assert isinstance(result, screen.ScreenReply)
+        if result.done or not (result.step or result.answer):
+            self.pointer.finish(result.done or "Done.")
+            self._guide = None
+            return
+        g["step"] = result.step or result.answer.splitlines()[0]
+        self.pointer.step(g["n"], g["step"], result.point, g["goal"])
+
+    def _guide_stop(self) -> None:
+        self._guide = None
+        self.pointer.hide()
+
+    def _remember_exchange(self, question: str, answer: str) -> None:
+        """Keep the question and answer, so a follow-up question can refer to them."""
+        self._conversation = (self._conversation + [(question, answer)])[-4:]
+        hotkey = self.config.ask_hotkey or self.config.command_hotkey
+        names = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win", "space": "Space", "right_alt": "Right Alt"}
+        keys = " + ".join(names.get(k, k.upper()) for k in hotkey.split("+") if k)
+        self.answer_popup.set_follow_up(len(self._conversation), keys)
+
     def _on_command_success(self, reply: object, duration: float, had_selection: bool, previous: object) -> None:
         assert isinstance(reply, AssistantReply)
+        self.dashboard.refresh_memory()
+        if reply.remembered and not reply.text.startswith("Remembered"):
+            # Learned along the way: say so briefly, after the reply itself has shown.
+            note = "Remembered: " + reply.remembered[-1]
+            QTimer.singleShot(1800, lambda: self.pill.show_info(note[:48], duration_ms=2600))
         prev = previous if isinstance(previous, str) else None
         if reply.kind == "action":
             self._restore_clipboard(prev)
@@ -1083,8 +1301,16 @@ class PageFlowController(QObject):
                 )
                 return
             self.pill.set_state("done", reply.text)
+            found = reply.screen if isinstance(reply.screen, screen.ScreenReply) else None
+            if found is not None and found.goal:
+                self.answer_popup.hide()
+                self._guide_start(found)
+                return
+            if found is not None and found.point is not None:
+                self.pointer.point(found.point, found.label)
             if reply.answer_popup:
-                self.answer_popup.show_answer(reply.question, reply.answer_popup, self.pill.geometry())
+                self._remember_exchange(reply.question, reply.answer_popup)
+                self.answer_popup.finish_answer(reply.question, reply.answer_popup, self.pill.geometry())
                 if reply.speak:
                     self.answer_popup.read_aloud()
             else:
@@ -1096,7 +1322,8 @@ class PageFlowController(QObject):
                 self.pill.set_state("error", "Nothing heard")
                 return
             self.pill.set_state("done", "Answered")
-            self.answer_popup.show_answer(reply.question, reply.text, self.pill.geometry())
+            self._remember_exchange(reply.question, reply.text)
+            self.answer_popup.finish_answer(reply.question, reply.text, self.pill.geometry())
             return
 
         cleaned = reply.text.strip()

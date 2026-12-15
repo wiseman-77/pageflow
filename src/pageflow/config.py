@@ -151,6 +151,7 @@ class AppConfig:
         default_factory=lambda: [{"app": "WhatsApp", "style": "casual"}, {"app": "VS Code", "style": "code"}]
     )
     learn_from_fixes: bool = True  # learn words the user corrects right after a dictation
+    memory_enabled: bool = True  # remember facts about the user (memory.py) and use them in commands
     last_version: str = ""  # the version the user last saw; a newer one shows "What's new" on Home
     # Set only on the copy of the config a dictation uses (the style of the app in front).
     style_rule: str = ""

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Literal
 
 import httpx
@@ -317,6 +318,8 @@ def _extract_openrouter_text(data: dict) -> str:
 
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# The same request, answered piece by piece as server-sent events.
+GEMINI_STREAM_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
 GEMINI_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -387,6 +390,13 @@ def _post_json(
     assert resp is not None
 
     if resp.status_code >= 400:
+        raise _http_error(resp, label)
+    return extractor(resp.json())
+
+
+def _http_error(resp: httpx.Response, label: str) -> "TranscriptionError":
+    """The TranscriptionError for a failed response (status 400 and up)."""
+    if True:
         detail = ""
         retry_after = None
         try:
@@ -398,14 +408,110 @@ def _post_json(
             detail = resp.text[:300]
         if resp.status_code == 429:
             detail = "daily or per-minute limit reached for this model. " + detail.split(". ")[0]
-        raise TranscriptionError(
+        return TranscriptionError(
             f"{label} API error ({resp.status_code}): {detail}",
             status=resp.status_code,
             retryable=resp.status_code == 429 or resp.status_code >= 500,
             retry_after=retry_after,
         )
 
-    return extractor(resp.json())
+
+def _gemini_chunk_text(chunk: dict) -> str:
+    """The answer text in one streamed piece (thought summaries left out), not tidied."""
+    candidates = chunk.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = candidates[0].get("content", {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought"))
+
+
+def _openai_chunk_text(chunk: dict) -> str:
+    """The text in one streamed OpenAI-style piece (choices[0].delta.content)."""
+    choices = chunk.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return ""
+    delta = choices[0].get("delta") or {}
+    content = delta.get("content") if isinstance(delta, dict) else None
+    return content if isinstance(content, str) else ""
+
+
+def _stream_gemini(
+    url: str, payload: dict, headers: dict, label: str, timeout: float, on_text: Callable[[str], None]
+) -> str:
+    """Like _post_json for Gemini, but reads the reply as it is written and calls
+    on_text with everything received so far. Returns the whole reply."""
+    return _stream_sse(url, payload, headers, label, timeout, on_text, _gemini_chunk_text)
+
+
+def _stream_openai(
+    url: str, payload: dict, headers: dict, label: str, timeout: float, on_text: Callable[[str], None]
+) -> str:
+    """The same for OpenAI-style chat APIs (OpenRouter, Groq and the like)."""
+    return _stream_sse(url, {**payload, "stream": True}, headers, label, timeout, on_text, _openai_chunk_text)
+
+
+def _post_text(
+    url: str,
+    payload: dict,
+    headers: dict,
+    label: str,
+    timeout: float,
+    on_text: Callable[[str], None] | None,
+    gemini: bool,
+) -> str:
+    """One request for text: streamed when on_text is given, in one piece otherwise."""
+    if on_text is None:
+        return _post_json(url, payload, headers, label, timeout, _extract_gemini_text if gemini else _extract_openrouter_text)
+    if gemini:
+        stream_url = url.replace(":generateContent", ":streamGenerateContent?alt=sse")
+        return _stream_gemini(stream_url, payload, headers, label, timeout, on_text)
+    return _stream_openai(url, payload, headers, label, timeout, on_text)
+
+
+def _stream_sse(
+    url: str,
+    payload: dict,
+    headers: dict,
+    label: str,
+    timeout: float,
+    on_text: Callable[[str], None],
+    piece_of: Callable[[dict], str],
+) -> str:
+    """POST, then read server-sent events, calling on_text with the text so far."""
+    for attempt in range(2):
+        text = ""
+        try:
+            with _client().stream("POST", url, json=payload, headers=headers, timeout=timeout) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    raise _http_error(resp, label)
+                for line in resp.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        chunk = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue  # "[DONE]" and keep-alive comments
+                    piece = piece_of(chunk) if isinstance(chunk, dict) else ""
+                    if piece:
+                        text += piece
+                        try:
+                            on_text(text)
+                        except Exception:
+                            pass  # showing progress must never break the answer
+            return tidy_spacing(text)
+        except httpx.TimeoutException as exc:
+            raise TranscriptionError(
+                f"{label} timed out after {timeout:.0f}s. Try a faster model.", retryable=True
+            ) from exc
+        except httpx.TransportError as exc:
+            # A kept-alive connection the server already closed: retry once, if nothing arrived yet.
+            if attempt == 0 and not text:
+                continue
+            raise TranscriptionError(f"Network error: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise TranscriptionError(f"Network error: {exc}") from exc
+    raise TranscriptionError("Network error")
 
 
 def _error_detail(err_json: object) -> str:
@@ -467,15 +573,24 @@ def _stt(wav_bytes: bytes, config: AppConfig, p: providers.Provider, key: str, t
         return tidy_spacing(resp.text)
 
 
-def _chat(p: providers.Provider, key: str, model: str, system: str, user: str, timeout: float, label: str) -> str:
-    """One OpenAI-style chat call; returns the reply text."""
+def _chat(
+    p: providers.Provider,
+    key: str,
+    model: str,
+    system: str,
+    user: str,
+    timeout: float,
+    label: str,
+    on_text: Callable[[str], None] | None = None,
+) -> str:
+    """One OpenAI-style chat call; returns the reply text (streamed to on_text when given)."""
     payload = {
         "model": model,
         "temperature": 0.1,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
     }
     headers = {"Content-Type": "application/json", **p.headers(key)}
-    return _post_json(p.chat_url, payload, headers, label, timeout, _extract_openrouter_text)
+    return _post_text(p.chat_url, payload, headers, label, timeout, on_text, gemini=False)
 
 
 def _transcribe_stt(wav_bytes: bytes, config: AppConfig, p: providers.Provider, key: str, timeout: float) -> tuple[str, str]:
@@ -787,7 +902,9 @@ Rules:
 _search_ok = True
 
 
-def build_assistant_prompt(custom_vocabulary: str = "", routines: str = "", apps: str = "") -> str:
+def build_assistant_prompt(
+    custom_vocabulary: str = "", routines: str = "", apps: str = "", memory_on: bool = False
+) -> str:
     from datetime import datetime
 
     parts = [ASSISTANT_PROMPT, f"Current local date and time: {datetime.now():%A %d %B %Y, %H:%M}."]
@@ -819,6 +936,13 @@ def build_assistant_prompt(custom_vocabulary: str = "", routines: str = "", apps
     vocab = custom_vocabulary.strip()
     if vocab:
         parts.append(f"Preferred spelling for custom terms/names: {vocab}")
+    if memory_on:
+        from . import memory
+
+        known = memory.prompt_block()
+        if known:
+            parts.append(known)
+        parts.append(memory.LEARN_RULE)
     return "\n".join(parts)
 
 
@@ -829,7 +953,9 @@ def _apps(config: AppConfig) -> str:
     return config.composio_apps.strip(",") or "none yet"
 
 
-def ask_model(config: AppConfig, system: str, user: str, timeout: float = 40.0) -> str:
+def ask_model(
+    config: AppConfig, system: str, user: str, timeout: float = 40.0, on_text: Callable[[str], None] | None = None
+) -> str:
     """A plain text request to the chosen provider (no audio); returns the reply text."""
     key = config.active_api_key()
     if not key:
@@ -838,7 +964,7 @@ def ask_model(config: AppConfig, system: str, user: str, timeout: float = 40.0) 
     if p.speech_only:
         raise TranscriptionError(f"{p.name} only turns speech into text. Pick another provider for commands.")
     if p.uses_stt:
-        return _chat(p, key, config.model_for(p.id), system, user, timeout, p.name)
+        return _chat(p, key, config.model_for(p.id), system, user, timeout, p.name, on_text)
     if config.provider != "gemini":
         payload = {
             "model": config.active_model(),
@@ -846,7 +972,7 @@ def ask_model(config: AppConfig, system: str, user: str, timeout: float = 40.0) 
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}", "X-Title": "PageFlow"}
-        return _post_json(OPENROUTER_URL, payload, headers, "Openrouter", timeout, _extract_openrouter_text)
+        return _post_text(OPENROUTER_URL, payload, headers, "Openrouter", timeout, on_text, gemini=False)
     headers = {"Content-Type": "application/json", "x-goog-api-key": key}
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
@@ -857,7 +983,7 @@ def ask_model(config: AppConfig, system: str, user: str, timeout: float = 40.0) 
     last: TranscriptionError | None = None
     for model in models:
         try:
-            return _post_json(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, _extract_gemini_text)
+            return _post_text(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, on_text, gemini=True)
         except TranscriptionError as exc:
             if not exc.retryable:
                 raise
@@ -866,7 +992,14 @@ def ask_model(config: AppConfig, system: str, user: str, timeout: float = 40.0) 
     raise last
 
 
-def ask_model_image(config: AppConfig, system: str, user: str, jpeg: bytes, timeout: float = 60.0) -> str:
+def ask_model_image(
+    config: AppConfig,
+    system: str,
+    user: str,
+    jpeg: bytes,
+    timeout: float = 60.0,
+    on_text: Callable[[str], None] | None = None,
+) -> str:
     """Like ask_model, with a picture (a JPEG of the user's screen). Needs a provider whose model reads images."""
     key = config.active_api_key()
     if not key:
@@ -886,7 +1019,7 @@ def ask_model_image(config: AppConfig, system: str, user: str, jpeg: bytes, time
         last: TranscriptionError | None = None
         for model in models:
             try:
-                return _post_json(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, _extract_gemini_text)
+                return _post_text(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, on_text, gemini=True)
             except TranscriptionError as exc:
                 if not exc.retryable:
                     raise
@@ -898,10 +1031,10 @@ def ask_model_image(config: AppConfig, system: str, user: str, jpeg: bytes, time
     if p.uses_stt:
         payload = {"model": config.model_for(p.id), "temperature": 0.2, "messages": messages}
         headers = {"Content-Type": "application/json", **p.headers(key)}
-        return _post_json(p.chat_url, payload, headers, p.name, timeout, _extract_openrouter_text)
+        return _post_text(p.chat_url, payload, headers, p.name, timeout, on_text, gemini=False)
     payload = {"model": config.active_model(), "temperature": 0.2, "messages": messages}
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}", "X-Title": "PageFlow"}
-    return _post_json(OPENROUTER_URL, payload, headers, "Openrouter", timeout, _extract_openrouter_text)
+    return _post_text(OPENROUTER_URL, payload, headers, "Openrouter", timeout, on_text, gemini=False)
 
 
 SEARCH_RULE = (
@@ -912,6 +1045,44 @@ SEARCH_RULE = (
     "question: reply SEARCH. Do not reply SEARCH for things you already know, for writing or editing text, "
     "for the user's own apps, or for a request to open a site or search on YouTube."
 )
+
+
+FOLLOW_UP_NOTE = (
+    "This may be a follow-up to the conversation above: read words like it, that, this, more and "
+    "the second one from it. The Q: line restates the new question in full."
+)
+MAX_HISTORY = 4
+
+
+def _history(history: list[tuple[str, str]] | None) -> list[tuple[str, str]]:
+    """The last few (question, answer) exchanges, answers trimmed so the request stays small."""
+    out = []
+    for q, a in (history or [])[-MAX_HISTORY:]:
+        a = a.strip()
+        if len(a) > 1500:
+            a = a[:1500].rstrip() + " ..."
+        out.append((q.strip() or "(question)", a))
+    return out
+
+
+def history_messages(history: list[tuple[str, str]] | None) -> list[dict]:
+    """Earlier exchanges as OpenAI-style chat messages."""
+    msgs = []
+    for q, a in _history(history):
+        msgs.append({"role": "user", "content": f"(spoken) {q}"})
+        msgs.append({"role": "assistant", "content": f"ANSWER\nQ: {q}\n\n{a}"})
+    return msgs
+
+
+def history_text(history: list[tuple[str, str]] | None) -> str:
+    """Earlier exchanges written out, for providers that get one block of text."""
+    turns = _history(history)
+    if not turns:
+        return ""
+    lines = ["Conversation so far:"]
+    for q, a in turns:
+        lines += [f"I asked: {q}", f"You answered: {a}"]
+    return "\n".join(lines) + "\n" + FOLLOW_UP_NOTE + "\n\n"
 
 
 def assistant_user_text(selected_text: str) -> str:
@@ -929,14 +1100,22 @@ def build_gemini_assistant_payload(
     apps: str = "",
     offer_search: bool = False,
     note: str = "",
+    memory_on: bool = False,
+    history: list[tuple[str, str]] | None = None,
 ) -> dict:
-    system = build_assistant_prompt(custom_vocabulary, routines, apps)
+    system = build_assistant_prompt(custom_vocabulary, routines, apps, memory_on)
     if offer_search:
         system += "\n" + SEARCH_RULE
     user_text = assistant_user_text(selected_text) + (f"\n{note}" if note else "")
+    earlier = []
+    for q, a in _history(history):
+        earlier.append({"role": "user", "parts": [{"text": f"(spoken) {q}"}]})
+        earlier.append({"role": "model", "parts": [{"text": f"ANSWER\nQ: {q}\n\n{a}"}]})
+    if earlier:
+        user_text += "\n" + FOLLOW_UP_NOTE
     payload: dict = {
         "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [
+        "contents": earlier + [
             {
                 "role": "user",
                 "parts": [
@@ -965,9 +1144,55 @@ def split_question(text: str) -> tuple[str, str]:
     if first.strip().lower().startswith("q:"):
         question = first.strip()[2:].strip()
         if question == "(nothing heard)":
-            return "", rest.strip()
-        return question, rest.strip()
-    return "", text
+            return "", _drop_answer_label(rest)
+        return question, _drop_answer_label(rest)
+    return "", _drop_answer_label(text)
+
+
+def _drop_answer_label(text: str) -> str:
+    """Remove an "A:" the model sometimes puts before the answer (after "Q: ...")."""
+    return re.sub(r"^\s*A:\s*", "", text.strip(), count=1)
+
+
+_MEMORY_LINE = re.compile(r"^\s*REMEMBER:\s*(.+?)\s*$", re.MULTILINE)
+
+
+def take_memory_lines(raw: str) -> tuple[str, list[str]]:
+    """Split the model's "REMEMBER: <fact>" lines from its reply. Returns (reply, facts)."""
+    facts = [m.group(1).strip() for m in _MEMORY_LINE.finditer(raw) if m.group(1).strip()]
+    return _MEMORY_LINE.sub("", raw).rstrip(), facts
+
+
+def partial_answer(raw: str, as_answer: bool = False) -> tuple[str, str] | None:
+    """(question, answer so far) while an ANSWER reply streams in, or None for other kinds.
+    With as_answer, a TEXT reply counts too (the Ask shortcut shows text instead of typing it)."""
+    first, sep, rest = _split_keyword_line(raw.lstrip()).partition("\n")
+    if not sep:
+        return None
+    keyword = first.strip().rstrip(":").upper()
+    if keyword == "ANSWER":
+        body = rest
+    elif first.strip().lower().startswith("q:"):
+        body = raw.lstrip()
+    elif keyword == "TEXT" and as_answer:
+        body = "Q: \n" + rest
+    else:
+        return None
+    q_line, sep2, answer = body.lstrip("\n").partition("\n")
+    if not sep2:
+        return None
+    question = q_line.strip()[2:].strip() if q_line.strip().lower().startswith("q:") else ""
+    if not question and not q_line.strip().lower().startswith("q:"):
+        answer = body
+    answer = _drop_answer_label(_MEMORY_LINE.sub("", answer))
+    if answer.strip() == "A":
+        answer = ""  # an "A:" label still arriving
+    # Hide a last line that may still become "REMEMBER: ..." as more text arrives.
+    head, _, last = answer.rpartition("\n")
+    if last.strip() and "REMEMBER:".startswith(last.strip()[:9]):
+        answer = head
+    answer = answer.strip()
+    return (question, answer) if answer else None
 
 
 @dataclass
@@ -981,12 +1206,32 @@ class AssistantReply:
     pending: list | None = None  # app actions (composio.PlannedCall) waiting for the user's approval
     connect_app: str = ""  # an app the command needs that is not connected yet
     speak: bool = False  # read the popup aloud right away (the daily briefing)
+    learned: list[str] = field(default_factory=list)  # facts the model offered to remember
+    remembered: list[str] = field(default_factory=list)  # facts actually stored (shown to the user)
+    screen: object = None  # screen.ScreenReply for a question about the screen (where to point, a guide)
 
 
 def parse_assistant_reply(raw: str, has_selection: bool) -> AssistantReply:
     from .actions import parse_actions
 
-    text = strip_code_fence(raw)
+    raw, learned = take_memory_lines(raw)
+    reply = _parse_reply(raw, has_selection, parse_actions)
+    reply.learned = learned
+    return reply
+
+
+_KEYWORD_SAME_LINE = re.compile(r"^\s*(TEXT|ANSWER)\s*:?[ \t]+(\S.*)$")
+
+
+def _split_keyword_line(text: str) -> str:
+    """"ANSWER Q: ..." on one line becomes "ANSWER" and "Q: ..." on two."""
+    first, sep, rest = text.partition("\n")
+    m = _KEYWORD_SAME_LINE.match(first)
+    return f"{m.group(1)}\n{m.group(2)}{sep}{rest}" if m else text
+
+
+def _parse_reply(raw: str, has_selection: bool, parse_actions) -> AssistantReply:
+    text = _split_keyword_line(strip_code_fence(raw))
     steps = parse_actions(text)
     if steps is not None:
         return AssistantReply("action", actions=steps)
@@ -1007,7 +1252,12 @@ def parse_assistant_reply(raw: str, has_selection: bool) -> AssistantReply:
 
 
 def run_voice_assistant(
-    wav_bytes: bytes, selected_text: str, config: AppConfig, timeout: float = 45.0
+    wav_bytes: bytes,
+    selected_text: str,
+    config: AppConfig,
+    timeout: float = 45.0,
+    on_partial: Callable[[str], None] | None = None,
+    history: list[tuple[str, str]] | None = None,
 ) -> AssistantReply:
     """The command shortcut: edit the selection, write text, answer a question
     or run a PC action, whichever the spoken instruction asks for."""
@@ -1025,8 +1275,8 @@ def run_voice_assistant(
         if not spoken.strip():
             raise TranscriptionError("No speech was heard.")
         model = config.model_for(p.id)
-        user = assistant_user_text(selected_text) + f"\nMy spoken instruction (as text): {spoken}"
-        raw = _chat(p, api_key, model, build_assistant_prompt(config.custom_vocabulary, config.routines, _apps(config)), user, timeout, p.name)
+        user = history_text(history) + assistant_user_text(selected_text) + f"\nMy spoken instruction (as text): {spoken}"
+        raw = _chat(p, api_key, model, build_assistant_prompt(config.custom_vocabulary, config.routines, _apps(config), config.memory_enabled), user, timeout, p.name, on_partial)
         reply = parse_assistant_reply(raw, has_selection)
         reply.model = model
         return reply
@@ -1037,11 +1287,12 @@ def run_voice_assistant(
             "model": model,
             "temperature": 0.3,
             "messages": [
-                {"role": "system", "content": build_assistant_prompt(config.custom_vocabulary, config.routines, _apps(config))},
+                {"role": "system", "content": build_assistant_prompt(config.custom_vocabulary, config.routines, _apps(config), config.memory_enabled)},
+                *history_messages(history),
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": assistant_user_text(selected_text)},
+                        {"type": "text", "text": assistant_user_text(selected_text) + (("\n" + FOLLOW_UP_NOTE) if history else "")},
                         {
                             "type": "input_audio",
                             "input_audio": {"data": base64.b64encode(wav_bytes).decode("ascii"), "format": "wav"},
@@ -1056,7 +1307,7 @@ def run_voice_assistant(
             "HTTP-Referer": "https://pageflow.local",
             "X-Title": "PageFlow",
         }
-        raw = _post_json(OPENROUTER_URL, payload, headers, "Openrouter", timeout, _extract_openrouter_text)
+        raw = _post_text(OPENROUTER_URL, payload, headers, "Openrouter", timeout, on_partial, gemini=False)
         reply = parse_assistant_reply(raw, has_selection)
         reply.model = model
         return reply
@@ -1067,15 +1318,14 @@ def run_voice_assistant(
     models = list(dict.fromkeys(m for m in [main] + GEMINI_MODELS if not is_transcribe_model(m)))
     last_error: TranscriptionError | None = None
     for model in models:
-        url = GEMINI_URL.format(model=model)
         # Fast path: no web search. Searching adds up to 2 s, so the model asks for it
         # (the SEARCH reply) only when the question needs fresh facts from the web.
         try:
             payload = build_gemini_assistant_payload(
-                wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config),
+                wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config), memory_on=config.memory_enabled, history=history,
                 offer_search=_search_ok,
             )
-            raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
+            raw = _ask_gemini(model, payload, headers, timeout, on_partial)
         except TranscriptionError as exc:
             if not exc.retryable:
                 raise
@@ -1083,15 +1333,32 @@ def run_voice_assistant(
             continue
         reply = parse_assistant_reply(raw, has_selection)
         if reply.kind == "search":
-            reply = _search_answer(url, wav_bytes, selected_text, config, headers, timeout, has_selection)
+            reply = _search_answer(model, wav_bytes, selected_text, config, headers, timeout, has_selection, on_partial, history)
         reply.model = model
         return reply
     assert last_error is not None
     raise last_error
 
 
+def _ask_gemini(
+    model: str, payload: dict, headers: dict, timeout: float, on_partial: Callable[[str], None] | None
+) -> str:
+    """One assistant request: streamed when someone is watching the reply arrive."""
+    if on_partial is None:
+        return _post_json(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, _extract_gemini_text)
+    return _stream_gemini(GEMINI_STREAM_URL.format(model=model), payload, headers, "Gemini", timeout, on_partial)
+
+
 def _search_answer(
-    url: str, wav_bytes: bytes, selected_text: str, config: AppConfig, headers: dict, timeout: float, has_selection: bool
+    model: str,
+    wav_bytes: bytes,
+    selected_text: str,
+    config: AppConfig,
+    headers: dict,
+    timeout: float,
+    has_selection: bool,
+    on_partial: Callable[[str], None] | None = None,
+    history: list[tuple[str, str]] | None = None,
 ) -> AssistantReply:
     """The model asked for web search: ask again with Google Search turned on."""
     global _search_ok
@@ -1099,21 +1366,21 @@ def _search_answer(
     try:
         payload = build_gemini_assistant_payload(
             wav_bytes, selected_text, config.custom_vocabulary, search=True, routines=config.routines,
-            apps=_apps(config), note=note,
+            apps=_apps(config), memory_on=config.memory_enabled, history=history, note=note,
         )
-        raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
+        raw = _ask_gemini(model, payload, headers, timeout, on_partial)
     except TranscriptionError as exc:
         if exc.status not in (400, 429):
             raise
         _search_ok = False  # no search quota or no search on this model: answer from what it knows
         payload = build_gemini_assistant_payload(
-            wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config),
+            wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config), memory_on=config.memory_enabled, history=history,
             note=(
                 "Web search is not available right now. If the question needs live facts, reply ACTION with "
                 "web_search for it so the user sees the results in their browser; otherwise answer."
             ),
         )
-        raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
+        raw = _ask_gemini(model, payload, headers, timeout, on_partial)
     reply = parse_assistant_reply(raw, has_selection)
     if reply.kind == "search":  # asked again: never loop
         reply = AssistantReply("answer", text="I could not look that up right now. Please try again.")

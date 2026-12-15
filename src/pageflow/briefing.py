@@ -26,10 +26,7 @@ is about, most important first, at most 5), **Reminders**. End with one line on 
 Times in 12-hour format. Plain words, short lines, no tables, no IDs. If a source is missing, say so in
 one short line at the end (for example: Connect Google Calendar on the Apps page to see meetings)."""
 
-SCREEN_PROMPT = """You help the user with what is on their screen. The picture is the window they are
-looking at right now. Answer their question about it directly and briefly. For an error, say what it
-means and the most likely fix in a few steps. Read text in the picture carefully; do not guess at text
-you cannot read. Simple markdown is fine; no tables or headings."""
+from .screen import SCREEN_PROMPT  # noqa: E402 (kept here for older imports)
 
 _EMAIL_KEYS = ("sender", "from", "subject", "snippet", "preview", "messagetimestamp", "date", "labelids")
 
@@ -132,51 +129,7 @@ def capture_window(hwnd: int, max_width: int = 1600) -> bytes | None:
     """A JPEG of what is on screen inside the window `hwnd` (as the user sees it), or None."""
     if sys.platform != "win32" or not hwnd:
         return None
-    from ctypes import wintypes
+    from . import screen
 
-    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
-    from PySide6.QtGui import QImage
-
-    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
-    rect = wintypes.RECT()
-    # The visible frame (without the invisible resize border), in physical pixels.
-    if ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
-        if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
-            return None
-    width, height = rect.right - rect.left, rect.bottom - rect.top
-    if width < 40 or height < 40:
-        return None
-    screen_dc = user32.GetDC(None)
-    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
-    old = gdi32.SelectObject(mem_dc, bitmap)
-    try:
-        gdi32.BitBlt(mem_dc, 0, 0, width, height, screen_dc, rect.left, rect.top, 0x00CC0020 | 0x40000000)  # SRCCOPY|CAPTUREBLT
-
-        class BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
-                        ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
-                        ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
-                        ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32)]
-
-        header = BITMAPINFOHEADER()
-        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        header.biWidth, header.biHeight = width, -height  # top-down rows
-        header.biPlanes, header.biBitCount = 1, 32
-        buffer = ctypes.create_string_buffer(width * height * 4)
-        if not gdi32.GetDIBits(mem_dc, bitmap, 0, height, buffer, ctypes.byref(header), 0):
-            return None
-        image = QImage(buffer.raw, width, height, width * 4, QImage.Format.Format_RGB32).copy()
-    finally:
-        gdi32.SelectObject(mem_dc, old)
-        gdi32.DeleteObject(bitmap)
-        gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(None, screen_dc)
-    if image.width() > max_width:
-        image = image.scaledToWidth(max_width, Qt.TransformationMode.SmoothTransformation)
-    data = QByteArray()
-    buf = QBuffer(data)
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    image.save(buf, "JPEG", 85)
-    buf.close()
-    return bytes(data.data())
+    shot = screen.capture(hwnd, with_controls=False)
+    return shot.jpeg if shot else None

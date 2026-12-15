@@ -72,7 +72,7 @@ from PySide6.QtWidgets import (
 )
 
 from .audio import list_input_devices
-from . import __version__, autostart, offline, tour, updater
+from . import __version__, autostart, memory, offline, tour, updater
 from .learning import learned_terms, merge_vocabulary
 from . import appstyle, composio, filetranscribe, meetings, providers, snippets
 from .config import (
@@ -2517,6 +2517,8 @@ class DashboardWindow(QMainWindow):
         ("About selected text", ["What does this mean?", "Is this email polite enough?"]),
         ("Your day", ["What's my day?", "Brief me"]),
         ("About your screen", ["What does this error mean?", "Summarize this page"]),
+        ("Follow-ups", ["And how many people live there?", "Write that as a message to Priya"]),
+        ("Show me how", ["Where is the export button?", "Walk me through adding a column"]),
     ]
 
     def _page(self, title: str, subtitle: str) -> tuple[QWidget, QVBoxLayout]:
@@ -2621,6 +2623,108 @@ class DashboardWindow(QMainWindow):
                 return
         self._schedule_save()
 
+    def _build_memory_card(self) -> QFrame:
+        """What PageFlow remembers about the user: a switch, the notes, and a way to add or remove them."""
+        card = self._settings_card()
+        self.chk_memory = ToggleSwitch()
+        self.chk_memory.toggled.connect(self._schedule_save)
+        self._add_setting_row(
+            card, "Remember things about me",
+            "PageFlow keeps short notes, like who Rahul is, and uses them when you ask. Kept on this PC and "
+            "sent to your AI provider with your requests. Never passwords or card numbers.",
+            self.chk_memory,
+        )
+        self.memory_card = card
+        body = QWidget()
+        v = QVBoxLayout(body)
+        v.setContentsMargins(20, 4, 20, 16)
+        v.setSpacing(8)
+        self.memory_rows = QVBoxLayout()
+        self.memory_rows.setSpacing(6)
+        v.addLayout(self.memory_rows)
+        add_row = QHBoxLayout()
+        add_row.setSpacing(8)
+        self.memory_input = QLineEdit()
+        self.memory_input.setPlaceholderText("Add something to remember, e.g. Rahul is my manager")
+        self.memory_input.returnPressed.connect(self._add_memory)
+        add_row.addWidget(self.memory_input, 1)
+        add_btn = QPushButton("Add")
+        _cls(add_btn, "Ghost")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.clicked.connect(self._add_memory)
+        add_row.addWidget(add_btn)
+        self.memory_clear_btn = QPushButton("Forget everything")
+        _cls(self.memory_clear_btn, "Ghost")
+        self.memory_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.memory_clear_btn.clicked.connect(self._clear_memory)
+        add_row.addWidget(self.memory_clear_btn)
+        v.addLayout(add_row)
+        card.layout().addWidget(body)
+        self.refresh_memory()
+        return card
+
+    def refresh_memory(self) -> None:
+        """Redraw the remembered notes (after a command added or removed some)."""
+        if not hasattr(self, "memory_rows"):
+            return
+        while self.memory_rows.count():
+            item = self.memory_rows.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        facts = memory.load()
+        if not facts:
+            self.memory_rows.addWidget(_label(
+                "Nothing yet. Say \u201cremember that Rahul is my manager\u201d, or add a note below.", "Faint", wrap=True))
+        for fact in reversed(facts):
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(10)
+            text = _label(fact["text"], wrap=True)
+            text.setStyleSheet("font-size: 13px;")
+            h.addWidget(text, 1)
+            if fact.get("source") == "auto":
+                tag = _label("learned", "Faint")
+                tag.setToolTip("PageFlow picked this up from one of your requests")
+                h.addWidget(tag)
+            remove = QPushButton()
+            _cls(remove, "Icon")
+            remove.setCursor(Qt.CursorShape.PointingHandCursor)
+            remove.setIcon(svg_to_icon(TRASH_SVG, size=32, color=MUTED))
+            remove.setIconSize(QSize(15, 15))
+            remove.setToolTip("Forget this")
+            remove.clicked.connect(lambda _c=False, t=fact["text"]: self._remove_memory(t))
+            h.addWidget(remove)
+            self.memory_rows.addWidget(row)
+        self.memory_clear_btn.setVisible(bool(facts))
+
+    def _add_memory(self) -> None:
+        text = self.memory_input.text().strip()
+        if not text:
+            return
+        stored = memory.add(text, "you")
+        if stored:
+            self.memory_input.clear()
+            self.refresh_memory()
+            self.toast.show_text("Remembered")
+        else:
+            self.toast.show_text("Not saved: no passwords or private numbers")
+
+    def _remove_memory(self, text: str) -> None:
+        memory.remove_exact(text)
+        self.refresh_memory()
+        self.toast.show_text("Forgotten")
+
+    def _clear_memory(self) -> None:
+        answer = QMessageBox.question(
+            self, "Forget everything?",
+            "PageFlow will forget everything it remembers about you. This cannot be undone.",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            memory.clear()
+            self.refresh_memory()
+            self.toast.show_text("Forgotten")
+
     def _build_ask(self) -> QWidget:
         page, lay = self._page("Ask & Control", "Ask a question or tell your PC what to do.")
 
@@ -2637,6 +2741,10 @@ class DashboardWindow(QMainWindow):
 
         lay.addWidget(_label("TRY ASKING", "Eyebrow"))
         lay.addLayout(self._example_grid(self.ASK_EXAMPLES))
+        lay.addSpacing(10)
+
+        lay.addWidget(_label("MEMORY", "Eyebrow"))
+        lay.addWidget(self._build_memory_card())
         lay.addSpacing(10)
 
         lay.addWidget(_label("CONTROL YOUR PC", "Eyebrow"))
@@ -4313,6 +4421,7 @@ class DashboardWindow(QMainWindow):
         self.vocab_input.setText(self.config.custom_vocabulary)
         self.snippet_list.set_items(self.config.snippets)
         self.chk_learn.setChecked(self.config.learn_from_fixes)
+        self.chk_memory.setChecked(self.config.memory_enabled)
         self.app_style_list.set_items(self.config.app_styles)
         self.theme_seg.set_value(self.config.theme if self.config.theme in ("system", "light", "dark") else "system")
         self.chk_animated_bg.setChecked(self.config.animated_background)
@@ -4400,6 +4509,7 @@ class DashboardWindow(QMainWindow):
         self.config.custom_vocabulary = self.vocab_input.text().strip()
         self.config.snippets = self.snippet_list.items()
         self.config.learn_from_fixes = self.chk_learn.isChecked()
+        self.config.memory_enabled = self.chk_memory.isChecked()
         self.config.app_styles = self.app_style_list.items()
         self.config.theme = self.theme_seg.value()
         self.config.animated_background = self.chk_animated_bg.isChecked()

@@ -58,6 +58,21 @@ STEPS: list[Step] = [
         "After a meeting, press Add tasks in Summarize. Action items become reminders, Todoist tasks or Google Tasks.",
     ),
     Step(
+        "1.6.0", 4, "example:Show me how",
+        "It points, then guides",
+        "Ask \u201cwhere is ...?\u201d and a ring lights up the button. Ask \u201cwalk me through ...\u201d and PageFlow shows each step on screen as you click.",
+    ),
+    Step(
+        "1.6.0", 4, "example:Follow-ups",
+        "Keep the conversation going",
+        "While an answer is open, ask again: \u201cand what about ...?\u201d. PageFlow remembers what it just said. Answers now appear word by word, too.",
+    ),
+    Step(
+        "1.6.0", 4, "memory_card",
+        "PageFlow remembers you",
+        "Say \u201cremember that Rahul is my manager\u201d, and later just \u201cemail Rahul\u201d. You can see and delete everything it keeps here.",
+    ),
+    Step(
         "1.5.0", 3, "row:command_combo",
         "One more shortcut",
         "Ctrl + Win + Shift is now one of the Commands shortcuts.",
