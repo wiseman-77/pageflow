@@ -620,10 +620,43 @@ def tidy_maths(text: str) -> str:
     return re.sub(r"(?<=[\w)\]])\^(\d{1,2}|n)(?![\w(])", lambda m: m.group(1).translate(_SUPER), text)
 
 
+def _alnum(text: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", text.lower())
+
+
+def vocabulary_needs_fix(text: str, vocabulary: str) -> bool:
+    """True when a custom word seems to be in the text but spelled another way
+    ("page flow" for "PageFlow"). Words already spelled right, or not spoken
+    at all, need no extra cleanup call."""
+    import difflib
+
+    words = re.findall(r"[\w']+", text)
+    for term in (t.strip() for t in vocabulary.split(",")):
+        if not term:
+            continue
+        if any(sep in term for sep in ("=", ">", ":")):
+            return True  # a spelling rule: let the model apply it
+        if re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", text):
+            continue  # already written exactly right
+        target = _alnum(term)
+        if not target:
+            continue
+        span = len(term.split()) + 1
+        for i in range(len(words)):
+            for j in range(i + 1, min(len(words), i + span) + 1):
+                piece = _alnum("".join(words[i:j]))
+                if piece == target or (
+                    len(target) >= 4 and difflib.SequenceMatcher(None, piece, target).ratio() >= 0.75
+                ):
+                    return True
+    return False
+
+
 def live_text_needs_cleanup(text: str, config: AppConfig) -> bool:
     """True when the live transcript does not yet match the chosen language mode,
-    or holds maths that the cleanup model writes in proper notation."""
-    if config.custom_vocabulary.strip() or config.style_rule.strip() or _MATHS.search(text):
+    holds maths that the cleanup model writes in proper notation, needs a style,
+    or has a custom word spelled another way. Each of these costs one more call."""
+    if config.style_rule.strip() or _MATHS.search(text) or vocabulary_needs_fix(text, config.custom_vocabulary):
         return True
     has_devanagari = bool(_DEVANAGARI.search(text))
     if config.language_mode in ("english", "hinglish"):
@@ -833,6 +866,54 @@ def ask_model(config: AppConfig, system: str, user: str, timeout: float = 40.0) 
     raise last
 
 
+def ask_model_image(config: AppConfig, system: str, user: str, jpeg: bytes, timeout: float = 60.0) -> str:
+    """Like ask_model, with a picture (a JPEG of the user's screen). Needs a provider whose model reads images."""
+    key = config.active_api_key()
+    if not key:
+        raise TranscriptionError(f"Missing {providers.get(config.provider).name} API key. Add it in Settings.")
+    p = providers.get(config.provider)
+    if p.speech_only:
+        raise TranscriptionError(f"{p.name} only turns speech into text. Pick another provider to ask about the screen.")
+    b64 = base64.b64encode(jpeg).decode("ascii")
+    if config.provider == "gemini":
+        headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+        payload = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": b64}}, {"text": user}]}],
+            "generationConfig": {"temperature": 0.2},
+        }
+        models = list(dict.fromkeys(m for m in [config.active_model()] + GEMINI_MODELS if not is_transcribe_model(m)))
+        last: TranscriptionError | None = None
+        for model in models:
+            try:
+                return _post_json(GEMINI_URL.format(model=model), payload, headers, "Gemini", timeout, _extract_gemini_text)
+            except TranscriptionError as exc:
+                if not exc.retryable:
+                    raise
+                last = exc
+        assert last is not None
+        raise last
+    content = [{"type": "text", "text": user}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+    if p.uses_stt:
+        payload = {"model": config.model_for(p.id), "temperature": 0.2, "messages": messages}
+        headers = {"Content-Type": "application/json", **p.headers(key)}
+        return _post_json(p.chat_url, payload, headers, p.name, timeout, _extract_openrouter_text)
+    payload = {"model": config.active_model(), "temperature": 0.2, "messages": messages}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}", "X-Title": "PageFlow"}
+    return _post_json(OPENROUTER_URL, payload, headers, "Openrouter", timeout, _extract_openrouter_text)
+
+
+SEARCH_RULE = (
+    "Web search: you cannot search the web in this reply, but PageFlow can run your answer again with Google "
+    "Search on. When a question needs live or recent facts (weather, news, prices, exchange rates, scores, "
+    "today's events, opening hours, anything 'right now', 'latest' or 'today'), reply with the single line "
+    "SEARCH and nothing else. Never say you have no real-time data and never open a website for such a "
+    "question: reply SEARCH. Do not reply SEARCH for things you already know, for writing or editing text, "
+    "for the user's own apps, or for a request to open a site or search on YouTube."
+)
+
+
 def assistant_user_text(selected_text: str) -> str:
     if selected_text.strip():
         return f"Selected text:\n<selected>\n{selected_text}\n</selected>\nFollow my spoken instruction."
@@ -846,15 +927,21 @@ def build_gemini_assistant_payload(
     search: bool = False,
     routines: str = "",
     apps: str = "",
+    offer_search: bool = False,
+    note: str = "",
 ) -> dict:
+    system = build_assistant_prompt(custom_vocabulary, routines, apps)
+    if offer_search:
+        system += "\n" + SEARCH_RULE
+    user_text = assistant_user_text(selected_text) + (f"\n{note}" if note else "")
     payload: dict = {
-        "systemInstruction": {"parts": [{"text": build_assistant_prompt(custom_vocabulary, routines, apps)}]},
+        "systemInstruction": {"parts": [{"text": system}]},
         "contents": [
             {
                 "role": "user",
                 "parts": [
                     {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
-                    {"text": assistant_user_text(selected_text)},
+                    {"text": user_text},
                 ],
             }
         ],
@@ -893,6 +980,7 @@ class AssistantReply:
     model: str = ""
     pending: list | None = None  # app actions (composio.PlannedCall) waiting for the user's approval
     connect_app: str = ""  # an app the command needs that is not connected yet
+    speak: bool = False  # read the popup aloud right away (the daily briefing)
 
 
 def parse_assistant_reply(raw: str, has_selection: bool) -> AssistantReply:
@@ -906,6 +994,8 @@ def parse_assistant_reply(raw: str, has_selection: bool) -> AssistantReply:
     keyword = first.strip().rstrip(":").upper()
     if keyword == "TEXT":
         return AssistantReply("text", text=rest.strip())
+    if keyword == "SEARCH" and not rest.strip():
+        return AssistantReply("search")
     if keyword == "ANSWER":
         question, answer = split_question(rest)
         return AssistantReply("answer", text=answer, question=question)
@@ -978,34 +1068,56 @@ def run_voice_assistant(
     last_error: TranscriptionError | None = None
     for model in models:
         url = GEMINI_URL.format(model=model)
-        raw = None
-        if _search_ok:
-            try:
-                payload = build_gemini_assistant_payload(
-                    wav_bytes, selected_text, config.custom_vocabulary, search=True, routines=config.routines, apps=_apps(config)
-                )
-                raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
-            except TranscriptionError as exc:
-                if exc.status not in (400, 429):
-                    raise
-                # No search quota or no search on this model: continue without it.
-                _search_ok = False
-        if raw is None:
-            try:
-                payload = build_gemini_assistant_payload(
-                    wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config)
-                )
-                raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
-            except TranscriptionError as exc:
-                if not exc.retryable:
-                    raise
-                last_error = exc
-                continue
+        # Fast path: no web search. Searching adds up to 2 s, so the model asks for it
+        # (the SEARCH reply) only when the question needs fresh facts from the web.
+        try:
+            payload = build_gemini_assistant_payload(
+                wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config),
+                offer_search=_search_ok,
+            )
+            raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
+        except TranscriptionError as exc:
+            if not exc.retryable:
+                raise
+            last_error = exc
+            continue
         reply = parse_assistant_reply(raw, has_selection)
+        if reply.kind == "search":
+            reply = _search_answer(url, wav_bytes, selected_text, config, headers, timeout, has_selection)
         reply.model = model
         return reply
     assert last_error is not None
     raise last_error
+
+
+def _search_answer(
+    url: str, wav_bytes: bytes, selected_text: str, config: AppConfig, headers: dict, timeout: float, has_selection: bool
+) -> AssistantReply:
+    """The model asked for web search: ask again with Google Search turned on."""
+    global _search_ok
+    note = "Web search is on now: use it and answer."
+    try:
+        payload = build_gemini_assistant_payload(
+            wav_bytes, selected_text, config.custom_vocabulary, search=True, routines=config.routines,
+            apps=_apps(config), note=note,
+        )
+        raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
+    except TranscriptionError as exc:
+        if exc.status not in (400, 429):
+            raise
+        _search_ok = False  # no search quota or no search on this model: answer from what it knows
+        payload = build_gemini_assistant_payload(
+            wav_bytes, selected_text, config.custom_vocabulary, routines=config.routines, apps=_apps(config),
+            note=(
+                "Web search is not available right now. If the question needs live facts, reply ACTION with "
+                "web_search for it so the user sees the results in their browser; otherwise answer."
+            ),
+        )
+        raw = _post_json(url, payload, headers, "Gemini", timeout, _extract_gemini_text)
+    reply = parse_assistant_reply(raw, has_selection)
+    if reply.kind == "search":  # asked again: never loop
+        reply = AssistantReply("answer", text="I could not look that up right now. Please try again.")
+    return reply
 
 
 def test_api_connection(provider: ProviderType, api_key: str, model: str, timeout: float = 15.0) -> tuple[bool, str]:

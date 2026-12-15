@@ -132,6 +132,11 @@ class AnswerPopup(QWidget):
         btn.setStyleSheet(style)
         return btn
 
+    def read_aloud(self) -> None:
+        """Start reading the answer (the daily briefing reads itself)."""
+        if not self._speaker.is_speaking():
+            self._toggle_read()
+
     def _toggle_read(self) -> None:
         if self._speaker.is_speaking():
             self._stop_reading()

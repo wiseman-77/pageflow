@@ -48,7 +48,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QGraphicsOpacityEffect,
     QGridLayout,
@@ -70,7 +72,7 @@ from PySide6.QtWidgets import (
 )
 
 from .audio import list_input_devices
-from . import __version__, autostart, offline, updater
+from . import __version__, autostart, offline, tour, updater
 from .learning import learned_terms, merge_vocabulary
 from . import appstyle, composio, filetranscribe, meetings, providers, snippets
 from .config import (
@@ -1309,6 +1311,89 @@ class AppStyleList(QWidget):
         self.changed.emit()
 
 
+class TasksDialog(QDialog):
+    """Pick which action items to keep, edit them, and choose where they go."""
+
+    DESTINATIONS = [("reminders", "PageFlow reminders"), ("todoist", "Todoist"), ("googletasks", "Google Tasks")]
+
+    def __init__(self, items: list[dict], title: str, dashboard: "DashboardWindow") -> None:
+        super().__init__(dashboard)
+        self.dashboard, self.title = dashboard, title
+        self.setWindowTitle("Add tasks")
+        self.setMinimumWidth(620)
+        self.setStyleSheet(dashboard.styleSheet() + f"QDialog {{ background: {BG}; }}")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 22, 24, 20)
+        v.setSpacing(12)
+        head = _label("Action items", "PageTitle")
+        head.setStyleSheet("font-size: 20px; font-weight: 650;")
+        v.addWidget(head)
+        v.addWidget(_label(f"From {title}. Untick any you do not want, or fix the wording.", "Muted", wrap=True))
+        self.rows: list[tuple[QCheckBox, QLineEdit, QLineEdit, dict]] = []
+        for item in items:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            check = QCheckBox()
+            owner = item.get("owner", "").lower()
+            check.setChecked(owner in ("", "you", "me") or not owner)
+            text = QLineEdit(item["task"])
+            text.setStyleSheet("QLineEdit { border-radius: 10px; padding: 7px 10px; }")
+            due = QLineEdit(item.get("due", "").replace("T", " "))
+            due.setPlaceholderText("No date")
+            due.setFixedWidth(150)
+            due.setStyleSheet("QLineEdit { border-radius: 10px; padding: 7px 10px; }")
+            row.addWidget(check)
+            row.addWidget(text, 1)
+            if item.get("owner") and owner not in ("you", "me"):
+                who = _label(item["owner"], "Faint")
+                who.setToolTip("Who it was given to")
+                row.addWidget(who)
+            row.addWidget(due)
+            v.addLayout(row)
+            self.rows.append((check, text, due, item))
+        v.addSpacing(6)
+        bottom = QHBoxLayout()
+        bottom.addWidget(_label("Add to", "Muted"))
+        self.where = QComboBox()
+        for key, name in self.DESTINATIONS:
+            self.where.addItem(name, key)
+        self.where.setMinimumWidth(200)
+        bottom.addWidget(self.where)
+        bottom.addStretch()
+        cancel = QPushButton("Cancel")
+        _cls(cancel, "Ghost")
+        cancel.clicked.connect(self.reject)
+        add = QPushButton("Add")
+        _cls(add, "Primary")
+        add.clicked.connect(self._add)
+        for b in (cancel, add):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        bottom.addWidget(cancel)
+        bottom.addWidget(add)
+        v.addLayout(bottom)
+
+    def chosen(self) -> list[dict]:
+        out = []
+        for check, text, due, _item in self.rows:
+            if not check.isChecked() or not text.text().strip():
+                continue
+            when = due.text().strip().replace(" ", "T", 1)
+            try:
+                datetime.fromisoformat(when) if when else None
+            except ValueError:
+                when = ""
+            out.append({"task": text.text().strip(), "due": when})
+        return out
+
+    def _add(self) -> None:
+        items = self.chosen()
+        if not items:
+            self.reject()
+            return
+        self.dashboard.add_tasks(self.where.currentData(), items, self.title)
+        self.accept()
+
+
 class Sidebar(QWidget):
     page_selected = Signal(int)
     theme_toggle_requested = Signal()
@@ -1896,6 +1981,7 @@ class DashboardWindow(QMainWindow):
     test_dictation_requested = Signal()
     check_updates_requested = Signal()
     app_task_requested = Signal(str, str)  # app, task: run through the connected apps (with approval)
+    app_calls_requested = Signal(str, object)  # app, ready composio.PlannedCall list: ask to approve
 
     def __init__(self, config: AppConfig, history: HistoryStore) -> None:
         super().__init__()
@@ -1922,6 +2008,7 @@ class DashboardWindow(QMainWindow):
         self._live_job: QThread | None = None
         self._live_text = ""
         self._meeting_jobs: set = set()
+        self.example_cards: dict[str, QWidget] = {}  # example cards by title (the tour points at some)
         self._call_app = ""  # set when the recording was started for a call PageFlow noticed
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -1940,6 +2027,7 @@ class DashboardWindow(QMainWindow):
         self._loading = False
         self.refresh_history(animate=False)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_system_scheme_changed)
+        QTimer.singleShot(0, self._check_whats_new)
 
     # ----- layout ----------------------------------------------------------
 
@@ -2040,6 +2128,7 @@ class DashboardWindow(QMainWindow):
         # Quick start card.
         quick = QFrame()
         _cls(quick, "Card")
+        self.quick_card = quick
         q = QHBoxLayout(quick)
         q.setContentsMargins(22, 20, 20, 20)
         q.setSpacing(18)
@@ -2121,6 +2210,72 @@ class DashboardWindow(QMainWindow):
         lay.addLayout(grid)
         lay.addStretch()
         return page
+
+    # ----- what's new: a guided tour after an update ---------------------------
+
+    def _check_whats_new(self) -> None:
+        """After an update, walk the user to each new feature (when the window is next open)."""
+        seen = self.config.last_version
+        just_updated = updater.UPDATED_FLAG in sys.argv  # the setup restarts PageFlow with this after an update
+        if not seen and not just_updated:
+            # First run: nothing to announce. Remember this version for next time.
+            self._remember_version()
+            return
+        if seen and not updater.is_newer(__version__, seen):
+            return
+        steps = tour.steps_between(seen or "0", __version__)
+        if not steps:
+            self._remember_version()
+            return
+        self._pending_tour = steps
+        if self.isVisible():
+            QTimer.singleShot(700, self._start_pending_tour)
+
+    def _start_pending_tour(self) -> None:
+        steps, self._pending_tour = getattr(self, "_pending_tour", None), None
+        if steps and self.isVisible() and getattr(self, "_tour", None) is None:
+            self.start_tour(steps)
+
+    def start_tour(self, steps: list | None = None) -> None:
+        """Show the tour; with no steps given, the newest version's (the "What's new" button)."""
+        if steps is None:
+            newest = [s for s in tour.STEPS if not updater.is_newer(s.version, __version__)]
+            latest = max((s.version for s in newest), key=updater.parse_version, default="")
+            steps = [s for s in newest if s.version == latest]
+        if not steps:
+            self.toast.show_text("Nothing new to show yet")
+            return
+        colors = {"card": CARD, "line": LINE, "text": TEXT, "muted": MUTED, "accent": ACCENT, "dark": IS_DARK}
+        self._tour = tour.TourOverlay(
+            self, steps, self._tour_target, self.sidebar.select, colors,
+            on_all_changes=lambda: QDesktopServices.openUrl(QUrl(updater.RELEASE_PAGE.format(version=__version__))),
+        )
+        self._tour.finished.connect(self._tour_finished)
+        self._tour.start()
+
+    def _tour_finished(self) -> None:
+        self._tour = None
+        self._remember_version()
+
+    def _tour_target(self, step: "tour.Step") -> QWidget | None:
+        kind, _, arg = step.target.partition(":")
+        try:
+            if kind == "row":
+                return getattr(self, arg).parentWidget()
+            if kind == "example":
+                return self.example_cards.get(arg)
+            if kind == "nav":
+                return self.sidebar.buttons[int(arg)]
+            return getattr(self, step.target)
+        except (AttributeError, IndexError, ValueError):
+            return None
+
+    def _remember_version(self) -> None:
+        """Save only the version seen, never the rest of the window's fields."""
+        if self._loading:
+            return
+        self.config.last_version = __version__
+        self.config.save()
 
     def _update_greeting(self) -> None:
         hour = datetime.now().hour
@@ -2259,6 +2414,12 @@ class DashboardWindow(QMainWindow):
         self.chk_punct = ToggleSwitch()
         self._add_setting_row(cleanup, "Remove filler words", "Drops um, uh, matlab, toh.", self.chk_fillers)
         self._add_setting_row(cleanup, "Smart punctuation", "", self.chk_punct)
+        self.chk_learn = ToggleSwitch()
+        self._add_setting_row(
+            cleanup, "Learn from your fixes",
+            "When you correct a name right after dictating, PageFlow spells it your way next time. Read on this PC only.",
+            self.chk_learn,
+        )
         self.vocab_input = QLineEdit()
         self.vocab_input.setPlaceholderText("Product names, people, jargon")
         self.vocab_input.setMinimumWidth(300)
@@ -2269,7 +2430,7 @@ class DashboardWindow(QMainWindow):
             self.vocab_input,
         )
         lay.addWidget(cleanup)
-        for chk in (self.chk_fillers, self.chk_punct):
+        for chk in (self.chk_fillers, self.chk_punct, self.chk_learn):
             chk.toggled.connect(self._schedule_save)
         self.vocab_input.textChanged.connect(self._schedule_save)
         lay.addSpacing(10)
@@ -2354,6 +2515,8 @@ class DashboardWindow(QMainWindow):
         ("Quick answers", ["What is the capital of Australia?", "How many grams in a pound?"]),
         ("Maths", ["What is 18% of 2,450?", "Split 3,600 between 4 people"]),
         ("About selected text", ["What does this mean?", "Is this email polite enough?"]),
+        ("Your day", ["What's my day?", "Brief me"]),
+        ("About your screen", ["What does this error mean?", "Summarize this page"]),
     ]
 
     def _page(self, title: str, subtitle: str) -> tuple[QWidget, QVBoxLayout]:
@@ -2388,6 +2551,7 @@ class DashboardWindow(QMainWindow):
                 v.addWidget(self._phrase(phrase))
             v.addStretch()
             grid.addWidget(card, i // 3, i % 3)
+            self.example_cards[title] = card
         return grid
 
     def _build_commands(self) -> QWidget:
@@ -3201,9 +3365,15 @@ class DashboardWindow(QMainWindow):
         send_menu.addAction("Save to Google Docs", lambda: self._send_meeting("googledocs"))
         self.meeting_send_btn.setMenu(send_menu)
         self.meeting_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.meeting_tasks_btn = QPushButton("Add tasks")
+        _cls(self.meeting_tasks_btn, "Ghost")
+        self.meeting_tasks_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.meeting_tasks_btn.setToolTip("Turn the action items into reminders or to-dos")
+        self.meeting_tasks_btn.clicked.connect(self._meeting_tasks)
         buttons.addWidget(self.meeting_tr_btn)
         buttons.addWidget(delete_btn)
         buttons.addStretch()
+        buttons.addWidget(self.meeting_tasks_btn)
         buttons.addWidget(self.meeting_send_btn)
         self.meeting_copy_btn, self.meeting_save_btn = copy_btn, save_btn
         for b in (self.meeting_tr_btn, delete_btn, copy_btn, save_btn):
@@ -3690,6 +3860,9 @@ class DashboardWindow(QMainWindow):
         self.meeting_tr_btn.setText("Show transcript")
         self.meeting_copy_btn.setVisible(bool(meeting.summary))
         self.meeting_send_btn.setVisible(bool(meeting.summary))
+        self.meeting_tasks_btn.setVisible(bool(meeting.summary))
+        self.meeting_tasks_btn.setEnabled(True)
+        self.meeting_tasks_btn.setText("Add tasks")
         self.meeting_save_btn.setVisible(meeting.done)
         # Names can be added after a call: only for recordings and audio with several speakers.
         multi = len(set(meetings.transcript_labels(meeting.transcript))) >= 2
@@ -3727,6 +3900,61 @@ class DashboardWindow(QMainWindow):
         job.finished.connect(lambda j=job: (self._meeting_jobs.discard(j), j.deleteLater()))
         self._meeting_jobs.add(job)
         job.start()
+
+    def _meeting_tasks(self) -> None:
+        m = self._meeting_shown
+        if m is None or not m.summary:
+            return
+        self.meeting_tasks_btn.setEnabled(False)
+        self.meeting_tasks_btn.setText("Finding tasks...")
+        config = self.config
+
+        def reset() -> None:
+            self.meeting_tasks_btn.setEnabled(True)
+            self.meeting_tasks_btn.setText("Add tasks")
+
+        def done(raw: object) -> None:
+            reset()
+            items = meetings.parse_tasks(str(raw))
+            if not items:
+                self.toast.show_text("No action items found in this meeting")
+                return
+            TasksDialog(items, m.display_title(), self).exec()
+
+        def failed(msg: str) -> None:
+            reset()
+            self.toast.show_text(msg[:90])
+
+        job = _BackgroundJob(lambda: ask_model(config, meetings.TASKS_PROMPT, meetings.tasks_input(m), 90.0))
+        job.done.connect(done)
+        job.failed.connect(failed)
+        job.finished.connect(lambda j=job: (self._meeting_jobs.discard(j), j.deleteLater()))
+        self._meeting_jobs.add(job)
+        job.start()
+
+    def add_tasks(self, where: str, items: list[dict], title: str) -> None:
+        """Called by the tasks dialog: reminders here, or to-dos in an app after approval."""
+        if where == "reminders":
+            from datetime import datetime as _dt, timedelta as _td
+
+            from . import reminders
+
+            tomorrow_9 = (_dt.now() + _td(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+            for item in items:
+                due = item.get("due") or ""
+                try:
+                    when = _dt.fromisoformat(due) if due else tomorrow_9
+                except ValueError:
+                    when = tomorrow_9
+                if "T" not in due and due:
+                    when = when.replace(hour=9, minute=0)  # a date only: remind that morning
+                if when < _dt.now():
+                    when = tomorrow_9
+                reminders.add(when, item["task"])
+            self.toast.show_text(f"Added {len(items)} reminder{'s' if len(items) != 1 else ''}")
+            return
+        calls = composio.task_calls(where, items, notes=f"From the meeting: {title}")
+        self.app_calls_requested.emit(where, calls)
 
     def _send_meeting(self, where: str) -> None:
         m = self._meeting_shown
@@ -3913,6 +4141,11 @@ class DashboardWindow(QMainWindow):
         self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.check_update_btn.clicked.connect(self.check_updates_requested.emit)
         self._add_setting_row(upd, "Check for updates", "", self.check_update_btn)
+        tour_btn = QPushButton("Show me")
+        _cls(tour_btn, "Ghost")
+        tour_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tour_btn.clicked.connect(lambda: self.start_tour())
+        self._add_setting_row(upd, "What's new", "A quick tour of the newest features", tour_btn)
         lay.addWidget(upd)
 
         lay.addWidget(_label("OFFLINE", "Eyebrow"))
@@ -4079,6 +4312,7 @@ class DashboardWindow(QMainWindow):
         self.chk_punct.setChecked(self.config.smart_punctuation)
         self.vocab_input.setText(self.config.custom_vocabulary)
         self.snippet_list.set_items(self.config.snippets)
+        self.chk_learn.setChecked(self.config.learn_from_fixes)
         self.app_style_list.set_items(self.config.app_styles)
         self.theme_seg.set_value(self.config.theme if self.config.theme in ("system", "light", "dark") else "system")
         self.chk_animated_bg.setChecked(self.config.animated_background)
@@ -4165,6 +4399,7 @@ class DashboardWindow(QMainWindow):
         self.config.smart_punctuation = self.chk_punct.isChecked()
         self.config.custom_vocabulary = self.vocab_input.text().strip()
         self.config.snippets = self.snippet_list.items()
+        self.config.learn_from_fixes = self.chk_learn.isChecked()
         self.config.app_styles = self.app_style_list.items()
         self.config.theme = self.theme_seg.value()
         self.config.animated_background = self.chk_animated_bg.isChecked()
@@ -4224,7 +4459,16 @@ class DashboardWindow(QMainWindow):
 
     # ----- history actions -------------------------------------------------
 
+    def history_changed(self) -> None:
+        """A dictation was added or removed. Redrawing History takes a few hundred ms, so it waits
+        until the window is open, and runs after the pill has updated."""
+        if self.isVisible():
+            QTimer.singleShot(0, lambda: self.refresh_history(animate=False))
+        else:
+            self._history_dirty = True
+
     def refresh_history(self, animate: bool = True) -> None:
+        self._history_dirty = False
         stats = compute_stats(self.history.entries)
         self.stat_words.set_value(stats.total_words, animate=animate)
         self.stat_wpm.set_value(stats.wpm, animate=animate)
@@ -4262,6 +4506,22 @@ class DashboardWindow(QMainWindow):
         else:
             self.toast.show_text("Saved")
         self.refresh_history(animate=False)
+
+    def learn_correction(self, entry: HistoryEntry, text: str) -> list[str]:
+        """A fix the user made in the app itself: update History and learn the new terms."""
+        old = entry.text
+        try:
+            self.history.update(entry, text)
+        except Exception:
+            pass
+        vocab, added = merge_vocabulary(self.config.custom_vocabulary, learned_terms(old, text))
+        if added:
+            was_loading, self._loading = self._loading, True
+            self.vocab_input.setText(vocab)
+            self._loading = was_loading
+            self._save_settings()
+        self.refresh_history(animate=False)
+        return added
 
     def _delete_entry(self, entry: HistoryEntry) -> None:
         self.history.remove(entry)
@@ -4338,6 +4598,10 @@ class DashboardWindow(QMainWindow):
     def showEvent(self, event: object) -> None:
         super().showEvent(event)  # type: ignore[arg-type]
         _set_title_bar_theme(self, IS_DARK)
+        if getattr(self, "_history_dirty", False):
+            self.refresh_history(animate=False)
+        if getattr(self, "_pending_tour", None):
+            QTimer.singleShot(700, self._start_pending_tour)
         QTimer.singleShot(0, self.panel.sync_running)
         self._refresh_meta()
         if self.stack.currentIndex() == 0:

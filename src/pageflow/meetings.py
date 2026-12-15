@@ -229,6 +229,45 @@ def corpus(items: list["Meeting"], max_chars: int) -> tuple[str, list["Meeting"]
     return "\n\n=====\n\n".join(parts), used
 
 
+TASKS_PROMPT = """List the action items from this meeting: things someone agreed or was asked to do.
+Reply with JSON only: a list of objects {"task": "<short imperative, e.g. Send the pricing deck to Neha>",
+"owner": "<who does it: You, a name, or empty if unclear>", "due": "<YYYY-MM-DD or YYYY-MM-DDTHH:MM, or empty>"}.
+Work out due dates from the meeting date given ("by Friday", "tomorrow"). "You" is the user. At most 15 items.
+Reply [] when there are none."""
+
+
+def tasks_input(m: "Meeting") -> str:
+    when = datetime.fromtimestamp(m.started).strftime("%A %d %B %Y, %H:%M")
+    parts = [f"Meeting: {m.display_title()} ({when})"]
+    if m.summary:
+        parts.append("Summary:\n" + plain_summary(m.summary))
+    if m.transcript:
+        parts.append("Transcript:\n" + m.transcript[:30000])
+    return "\n\n".join(parts)
+
+
+def parse_tasks(raw: str) -> list[dict]:
+    """[{"task", "owner", "due"}] from the model's JSON reply; bad items are dropped."""
+    match = re.search(r"\[.*\]", raw or "", re.S)
+    if not match:
+        return []
+    try:
+        data = json.loads(match.group(0))
+    except ValueError:
+        return []
+    out = []
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict) or not str(item.get("task") or "").strip():
+            continue
+        due = str(item.get("due") or "").strip()
+        try:
+            datetime.fromisoformat(due) if due else None
+        except ValueError:
+            due = ""
+        out.append({"task": str(item["task"]).strip(), "owner": str(item.get("owner") or "").strip(), "due": due})
+    return out[:15]
+
+
 def split_sources(raw: str) -> tuple[str, list[int]]:
     """Split the answer from its last "SOURCES: 1, 3" line."""
     lines = raw.strip().splitlines()

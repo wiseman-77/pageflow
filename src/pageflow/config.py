@@ -57,6 +57,7 @@ HOTKEY_PRESETS = [
 # shortcut, so pressing Alt during a dictation switches it to a command.
 COMMAND_HOTKEY_PRESETS = [
     "ctrl+win+alt",
+    "ctrl+win+shift",
     "ctrl+alt+space",
     "alt+shift+space",
     "ctrl+shift+alt",
@@ -149,6 +150,8 @@ class AppConfig:
     app_styles: list = field(
         default_factory=lambda: [{"app": "WhatsApp", "style": "casual"}, {"app": "VS Code", "style": "code"}]
     )
+    learn_from_fixes: bool = True  # learn words the user corrects right after a dictation
+    last_version: str = ""  # the version the user last saw; a newer one shows "What's new" on Home
     # Set only on the copy of the config a dictation uses (the style of the app in front).
     style_rule: str = ""
     ask_hotkey: str = ""  # "" = same as the command shortcut

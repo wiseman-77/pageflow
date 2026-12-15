@@ -17,7 +17,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .audio import AudioRecorder
 from .config import AppConfig, HistoryEntry, HistoryStore, LanguageMode
-from . import actions, appstyle, calldetect, composio, reminders, snippets
+from . import actions, appstyle, briefing, calldetect, composio, edits, reminders, snippets, uia
+from .learning import learned_terms
 from .ask_popup import AnswerPopup
 from .dashboard import DashboardWindow
 from .floating_pill import FloatingPill
@@ -33,6 +34,7 @@ from .transcriber import (
     finalize_live_text,
     prewarm,
     AssistantReply,
+    ask_model_image,
     ask_model,
     run_voice_assistant,
     transcribe_audio,
@@ -133,8 +135,11 @@ class CommandWorker(QThread):
     succeeded = Signal(object, float, bool, object)  # AssistantReply, duration, had selection, previous clipboard
     failed = Signal(str, object)  # message, previous clipboard
 
-    def __init__(self, wav_bytes: bytes, duration_sec: float, config: AppConfig, ask_only: bool = False) -> None:
+    def __init__(
+        self, wav_bytes: bytes, duration_sec: float, config: AppConfig, ask_only: bool = False, window: int = 0
+    ) -> None:
         super().__init__()
+        self.window = window  # the window in front when the shortcut was pressed (for "look at my screen")
         self.wav_bytes = wav_bytes
         self.duration_sec = duration_sec
         self.config = config
@@ -152,6 +157,13 @@ class CommandWorker(QThread):
                 rescued = composio.rescue_answer(reply.question, reply.text)
                 if rescued:
                     reply.kind, reply.actions, reply.text = "action", [rescued], ""
+            special = [s for s in reply.actions or [] if s.get("action") in ("briefing", "look_at_screen")]
+            if reply.kind == "action" and special:
+                self._special(special[0], reply)
+                reply.actions = [s for s in reply.actions if s not in special]
+                if not reply.actions:
+                    self.succeeded.emit(reply, self.duration_sec, bool(selected.strip()), previous)
+                    return
             if reply.kind == "action" and reply.actions:
                 contacts = self.config.whatsapp_contacts
                 reply.actions = route_to_apps(reply.actions, self.config)
@@ -169,6 +181,21 @@ class CommandWorker(QThread):
             self.failed.emit(str(exc), previous)
         except Exception as exc:
             self.failed.emit(f"Unexpected error: {exc}", previous)
+
+
+    def _special(self, step: dict, reply: AssistantReply) -> None:
+        """The daily briefing and questions about the screen."""
+        if step.get("action") == "briefing":
+            data = briefing.collect(self.config)
+            reply.answer_popup = ask_model(self.config, briefing.BRIEFING_PROMPT, briefing.briefing_input(data), 60.0)
+            reply.question, reply.text, reply.speak = "Your day", "Your day", True
+            return
+        question = str(step.get("question") or reply.question or "What is on my screen?").strip()
+        jpeg = briefing.capture_window(self.window)
+        if not jpeg:
+            raise actions.ActionError("Could not see the window. Click it and ask again.")
+        reply.answer_popup = ask_model_image(self.config, briefing.SCREEN_PROMPT, question, jpeg)
+        reply.question, reply.text = question, "Answered"
 
 
 APP_ANSWER_PROMPT = (
@@ -254,6 +281,23 @@ def plan_app_tasks(tasks: list[dict], config: AppConfig, reply: AssistantReply) 
         reply.question = reply.question or "From your apps"
         reply.answer_popup = (reply.answer_popup + "\n\n" + extra).strip()
         reply.text = "Done"
+
+
+class FnThread(QThread):
+    """Runs one function off the UI thread and hands back its result (None on error)."""
+
+    done = Signal(object)
+
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self.fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self.fn()
+        except Exception:
+            result = None
+        self.done.emit(result)
 
 
 class AppPlanWorker(QThread):
@@ -367,6 +411,8 @@ class PageFlowController(QObject):
         self._mode = "dictation"
         self._recording_started = 0.0
         self._dictation_style = ""  # "", "formal", "casual" or "code" for the dictation in progress
+        # The last dictation PageFlow typed: for "scratch that" and for learning from the user's fixes.
+        self._last_paste: dict | None = None
 
         self.pill = FloatingPill()
         self.dashboard = DashboardWindow(self.config, self.history)
@@ -421,6 +467,7 @@ class PageFlowController(QObject):
         self.dashboard.test_dictation_requested.connect(self.toggle_recording)
         self.dashboard.check_updates_requested.connect(lambda: self.check_for_updates(manual=True))
         self.dashboard.app_task_requested.connect(self._plan_app_task)
+        self.dashboard.app_calls_requested.connect(self._approve_app_calls)
 
         self._setup_tray()
         self._apply_ui_meta()
@@ -453,7 +500,7 @@ class PageFlowController(QObject):
             QTimer.singleShot(updater.FIRST_CHECK_DELAY_MS, self.check_for_updates)
             self._update_timer.start(updater.CHECK_INTERVAL_MS)
         if updater.UPDATED_FLAG in sys.argv:
-            QTimer.singleShot(1500, lambda: self._show_notice(f"PageFlow updated to version {__version__}."))
+            QTimer.singleShot(1500, lambda: self._show_notice(f"PageFlow updated to version {__version__}. Open PageFlow to see what's new."))
 
     # ----- reminders -----------------------------------------------------
 
@@ -672,6 +719,9 @@ class PageFlowController(QObject):
             self.pill.set_state("error", "Add API key in Settings")
             self.open_dashboard()
             return
+        if mode == "dictation":
+            self._check_fix()  # one last look at the previous dictation before the next
+        self._front_window = uia.foreground_window()  # for "what does this error mean?"
         self._mode = mode
         # The app in front decides the writing style (casual in WhatsApp, code in VS Code ...).
         self._dictation_style = ""
@@ -735,7 +785,9 @@ class PageFlowController(QObject):
         self.pill.set_state("processing")
         if self._mode in ("command", "ask"):
             ask_only, self._mode = self._mode == "ask", "dictation"
-            command = CommandWorker(wav_bytes, duration, self.config, ask_only=ask_only)
+            command = CommandWorker(
+                wav_bytes, duration, self.config, ask_only=ask_only, window=getattr(self, "_front_window", 0)
+            )
             command.succeeded.connect(self._on_command_success)
             command.failed.connect(self._on_command_error)
             command.finished.connect(lambda w=command: self._release_worker(w))
@@ -743,8 +795,10 @@ class PageFlowController(QObject):
             command.start()
             return
         config = self.config
-        if self._dictation_style:
-            config = dataclasses.replace(config, style_rule=appstyle.STYLE_RULES[self._dictation_style])
+        style = self._dictation_style
+        # With a live transcript, a casual style is done locally (appstyle.finish), not by another model call.
+        if style and not (live is not None and style in appstyle.LOCAL_STYLES):
+            config = dataclasses.replace(config, style_rule=appstyle.STYLE_RULES[style])
         worker = TranscribeWorker(wav_bytes, duration, config, live)
         worker.succeeded.connect(self._on_transcription_success)
         worker.notice.connect(self._show_notice)
@@ -761,6 +815,28 @@ class PageFlowController(QObject):
         worker.finished.connect(lambda w=worker: self._release_worker(w))
         self._workers.add(worker)
         worker.start()
+
+    def _approve_app_calls(self, app: str, calls: object) -> None:
+        """Ready-made app actions (meeting to-dos): connect the app first if needed, then approve."""
+        if not isinstance(calls, list) or not calls:
+            return
+        if not self.config.composio_api_key.strip():
+            self.answer_popup.show_answer(
+                "Connect your apps", "Add your Composio key on the **Apps** page to use Todoist or Google Tasks.",
+                self.pill.geometry(),
+            )
+            return
+        connected = {composio.norm(a) for a in self.config.composio_apps.split(",") if a.strip()}
+        name = composio.display_name(app)
+        if app not in connected:
+            self.answer_popup.show_connect(
+                f"Connect {name}", f"**{name} is not connected yet.** Connect it once, then add the tasks again.",
+                app, name, self.pill.geometry(),
+            )
+            return
+        cards = "\n\n---\n\n".join(composio.describe(c) for c in calls)
+        question = "Add this task?" if len(calls) == 1 else f"Add these {len(calls)} tasks?"
+        self.answer_popup.show_approval(question, cards, calls, self.pill.geometry())
 
     def _run_approved(self, calls: object) -> None:
         if not isinstance(calls, list) or not calls:
@@ -868,7 +944,12 @@ class PageFlowController(QObject):
         worker.deleteLater()
 
     def _on_transcription_success(self, text: str, duration: float) -> None:
+        if edits.is_scratch(text):
+            self._scratch_last()
+            return
         cleaned, restarted = apply_restart(text.strip())
+        cleaned, scratched = edits.apply_scratch(cleaned)
+        restarted = restarted or scratched
         cleaned = tidy_maths(cleaned)
         expanded = snippets.expand(cleaned, self.config.snippets) if cleaned else None
         if expanded is not None:
@@ -886,17 +967,102 @@ class PageFlowController(QObject):
             auto_paste=self.config.auto_paste,
             restore_clipboard=self.config.restore_clipboard,
         )
-        self.history.add(
-            HistoryEntry(
-                text=cleaned,
-                language_mode=self.config.language_mode,
-                provider=self.config.provider,
-                model=self.config.active_model(),
-                duration_sec=duration,
-            )
+        entry = HistoryEntry(
+            text=cleaned,
+            language_mode=self.config.language_mode,
+            provider=self.config.provider,
+            model=self.config.active_model(),
+            duration_sec=duration,
         )
-        self.dashboard.refresh_history()
+        # The pill first: the history and dashboard work below must not delay it.
         self.pill.set_state("done", "Pasted" if self.config.auto_paste else "Copied")
+        self.history.add(entry)
+        self.dashboard.history_changed()
+        self._last_paste = None
+        if self.config.auto_paste:
+            self._last_paste = {"text": cleaned, "hwnd": uia.foreground_window(), "time": time.monotonic(), "entry": entry}
+            if self.config.learn_from_fixes:
+                # Look for the user's own fixes a little later, and once more before the next dictation.
+                for delay in (15000, 45000):
+                    QTimer.singleShot(delay, lambda p=self._last_paste: self._check_fix(paste=p))
+
+    # ----- "scratch that" and learning from fixes ------------------------------------
+
+    def _scratch_last(self) -> None:
+        """Remove the last dictation PageFlow typed, if it is still there as typed."""
+        last = self._last_paste
+        if (
+            last is None
+            or time.monotonic() - last["time"] > 600
+            or uia.foreground_window() != last["hwnd"]
+        ):
+            self.pill.set_state("idle")
+            self.pill.show_info("Nothing to remove here", duration_ms=1800)
+            return
+        self._last_paste = None
+
+        def finish(field: object) -> None:
+            text = last["text"]
+            # When the box can be read, only delete if the dictation is still at its end as typed.
+            if isinstance(field, str) and not field.replace("\r\n", "\n").rstrip().endswith(text.rstrip()):
+                self.pill.set_state("idle")
+                self.pill.show_info("It was changed, so it was left as is", duration_ms=2200)
+                return
+            if uia.foreground_window() != last["hwnd"]:
+                self.pill.set_state("idle")
+                return
+            from pynput import keyboard
+
+            controller = keyboard.Controller()
+            for _ in range(min(edits.typed_length(text), 5000)):
+                controller.press(keyboard.Key.backspace)
+                controller.release(keyboard.Key.backspace)
+            try:
+                self.history.remove(last["entry"])
+                self.dashboard.history_changed()
+            except Exception:
+                pass
+            self.pill.set_state("done", "Removed")
+
+        reader = FnThread(uia.focused_text)
+        reader.done.connect(finish)
+        reader.finished.connect(lambda w=reader: self._release_worker(w))
+        self._workers.add(reader)
+        reader.start()
+
+    def _check_fix(self, paste: dict | None = None) -> None:
+        """Read the text box the last dictation went into and learn words the user corrected."""
+        last = self._last_paste
+        if (
+            last is None
+            or last.get("learned")
+            or (paste is not None and paste is not last)
+            or not self.config.learn_from_fixes
+            or not self.config.auto_paste
+        ):
+            return
+        if uia.foreground_window() != last["hwnd"]:
+            return
+
+        def done(field: object) -> None:
+            if not isinstance(field, str):
+                return
+            fixed = uia.corrected_span(last["text"], field)
+            if not fixed or fixed == last["text"].strip():
+                return
+            terms = learned_terms(last["text"], fixed)
+            if not terms:
+                return
+            added = self.dashboard.learn_correction(last["entry"], fixed)
+            last["learned"] = True  # learn from each dictation once
+            if added:
+                self.pill.show_info("Learned: " + ", ".join(added)[:40], duration_ms=2600)
+
+        reader = FnThread(uia.focused_text)
+        reader.done.connect(done)
+        reader.finished.connect(lambda w=reader: self._release_worker(w))
+        self._workers.add(reader)
+        reader.start()
 
     def _on_command_success(self, reply: object, duration: float, had_selection: bool, previous: object) -> None:
         assert isinstance(reply, AssistantReply)
@@ -919,6 +1085,8 @@ class PageFlowController(QObject):
             self.pill.set_state("done", reply.text)
             if reply.answer_popup:
                 self.answer_popup.show_answer(reply.question, reply.answer_popup, self.pill.geometry())
+                if reply.speak:
+                    self.answer_popup.read_aloud()
             else:
                 self.pill.show_info(reply.text, duration_ms=2200)
             return
@@ -941,6 +1109,11 @@ class PageFlowController(QObject):
             auto_paste=self.config.auto_paste,
             previous_clipboard=prev if self.config.auto_paste else None,
         )
+        if not self.config.auto_paste:
+            label = "Copied"
+        else:
+            label = "Replaced" if had_selection else "Inserted"
+        self.pill.set_state("done", label)
         self.history.add(
             HistoryEntry(
                 text=cleaned,
@@ -950,12 +1123,7 @@ class PageFlowController(QObject):
                 duration_sec=duration,
             )
         )
-        self.dashboard.refresh_history()
-        if not self.config.auto_paste:
-            label = "Copied"
-        else:
-            label = "Replaced" if had_selection else "Inserted"
-        self.pill.set_state("done", label)
+        self.dashboard.history_changed()
 
     def _insert_answer(self, text: str) -> None:
         # The popup never takes focus, so this pastes into the user's window.

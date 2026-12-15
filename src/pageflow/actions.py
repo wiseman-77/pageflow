@@ -103,6 +103,12 @@ ACTION_HELP = """PC actions you can run (instead of answering):
 - {"action": "timer", "minutes": <number>, "label": "<optional>"}
 - {"action": "list_reminders"}
 - {"action": "cancel_reminders"}
+- {"action": "briefing"}
+  (the user's day: "what's my day", "brief me", "what's on today", "good morning, what do I have")
+- {"action": "look_at_screen", "question": "<the user's question, cleaned up>"}
+  (when the question is about what is on their screen or in the window in front: "what does this error
+  mean", "summarize this page", "what am I looking at", "is this correct", "translate what's on screen".
+  PageFlow looks at the window and answers. Not when the question is about selected text)
 For a request with several steps, reply with a JSON list of up to 8 actions, for example
 "open Notepad and write a poem about rain":
 ACTION [{"action": "open_app", "name": "Notepad"}, {"action": "wait", "seconds": 2}, {"action": "type_text", "text": "<the poem>"}]"""

@@ -25,6 +25,8 @@ from . import __version__
 
 REPO = "wiseman-77/pageflow"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+TAG_API = f"https://api.github.com/repos/{REPO}/releases/tags/v{{version}}"
+RELEASE_PAGE = f"https://github.com/{REPO}/releases/tag/v{{version}}"
 SETUP_ASSET = "PageFlow-Setup.exe"
 CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000  # every 6 hours while running
 FIRST_CHECK_DELAY_MS = 30 * 1000  # let startup finish first
@@ -130,3 +132,23 @@ def launch_installer(setup: Path) -> None:
         args.append(f"/DIR={folder}")
     flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(args, creationflags=flags, close_fds=True)
+
+
+def whats_new(markdown: str) -> str:
+    """The "What's new" part of release notes: drops the title and the install section."""
+    keep, skipping = [], False
+    for line in markdown.replace("\r\n", "\n").split("\n"):
+        heading = line.lstrip("#").strip().lower() if line.startswith("#") else None
+        if heading is not None:
+            skipping = heading.startswith(("install", "download", "checksum", "sha"))
+            if heading.startswith("what's new") or heading.startswith("whats new") or line.startswith("# "):
+                continue  # the card has its own title
+        if not skipping:
+            keep.append(line)
+    return "\n".join(keep).strip()
+
+
+def release_notes(version: str = __version__, timeout: float = 15.0) -> str:
+    """This version's release notes from GitHub, trimmed to what changed. Raises on network errors."""
+    data = _get_json(TAG_API.format(version=version), timeout)
+    return whats_new(str(data.get("body") or ""))

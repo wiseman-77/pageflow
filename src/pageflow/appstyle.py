@@ -23,6 +23,9 @@ STYLE_HINTS = {
     "code": "Exact names, no full stop",
 }
 
+# Styles PageFlow can apply itself after a live transcript (see finish()), saving a model call.
+LOCAL_STYLES = {"casual"}
+
 STYLE_RULES = {
     "formal": (
         "Style: the text goes into a work email or document. Write it in a polished, professional tone with "

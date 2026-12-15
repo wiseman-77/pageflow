@@ -151,9 +151,10 @@ class LiveTranscriber:
             self.error = exc
             self._final = None
         finally:
+            # Hand the text back first: the close handshake adds about 0.1 s.
+            self._done.set()
             if ws is not None:
                 try:
                     ws.close()
                 except Exception:
                     pass
-            self._done.set()

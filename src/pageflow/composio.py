@@ -67,6 +67,7 @@ _NAMES = {
     "gmail": "Gmail", "googlecalendar": "Google Calendar", "googledrive": "Google Drive", "googledocs": "Google Docs",
     "googlesheets": "Google Sheets", "googlemeet": "Google Meet", "github": "GitHub", "linkedin": "LinkedIn",
     "youtube": "YouTube", "whatsapp": "WhatsApp", "hubspot": "HubSpot", "clickup": "ClickUp",
+    "googletasks": "Google Tasks",
 }
 
 
@@ -403,6 +404,34 @@ def current_event(key: str, user_id: str) -> dict | None:
     if items is None and isinstance(data.get("data"), dict):
         items = data["data"].get("items")
     return pick_event(items or [], now)
+
+
+# ----- to-do lists: meeting action items ---------------------------------------
+
+
+def task_calls(app: str, items: list[dict], notes: str = "") -> list[PlannedCall]:
+    """Ready-made calls that add each item ({"task", "due"}) to Todoist or Google Tasks.
+    The arguments follow the tools' schemas (TODOIST_CREATE_TASK, GOOGLETASKS_INSERT_TASK)."""
+    calls = []
+    for item in items:
+        title, due = item["task"].strip(), str(item.get("due") or "").strip()
+        if app == "todoist":
+            args: dict = {"content": title}
+            if notes:
+                args["description"] = notes
+            if due:
+                args["due_string"] = due.replace("T", " ")  # Todoist reads "2026-12-18 17:00" as local time
+            tool = Tool("TODOIST_CREATE_TASK", "Create a Todoist task")
+        else:
+            args = {"title": title, "tasklist_id": "@default"}
+            if notes:
+                args["notes"] = notes
+            if due:
+                args["due"] = due[:10]  # Google Tasks keeps only the date
+            tool = Tool("GOOGLETASKS_INSERT_TASK", "Create a Google Tasks task")
+        when = f" (due {due.replace('T', ' ')})" if due else ""
+        calls.append(PlannedCall(tool, args, f"Add to {display_name(app)}: {title}{when}"))
+    return calls
 
 
 # ----- planning with the language model -----------------------------------------

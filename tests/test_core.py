@@ -473,7 +473,13 @@ def test_live_text_cleanup_only_when_script_is_wrong() -> None:
     assert not live_text_needs_cleanup("कल मीटिंग", AppConfig(language_mode="hindi"))
     assert live_text_needs_cleanup("kal meeting", AppConfig(language_mode="hindi"))
     assert not live_text_needs_cleanup("Hello", AppConfig(language_mode="auto"))
-    assert live_text_needs_cleanup("Hello", AppConfig(language_mode="auto", custom_vocabulary="PageFlow"))
+    # Custom words cost a cleanup call only when one seems to be spelled another way.
+    vocab = AppConfig(language_mode="auto", custom_vocabulary="PageFlow, Neha Sharma")
+    assert not live_text_needs_cleanup("Hello", vocab)
+    assert not live_text_needs_cleanup("PageFlow is ready", vocab)
+    assert live_text_needs_cleanup("page flow is ready", vocab)
+    assert live_text_needs_cleanup("Ask Neha Sharmaa about it", vocab)
+    assert live_text_needs_cleanup("Hello", AppConfig(custom_vocabulary="vani -> Vaani"))
 
 
 def test_gemini_text_parts_join_without_extra_spaces() -> None:
@@ -1354,3 +1360,107 @@ def test_calendar_event_picking() -> None:
     ev = composio.pick_event(items, now)
     assert ev == {"title": "Standup", "people": ["Neha K", "Rahul"], "emails": ["neha.k@x.com", "rahul@x.com"]}
     assert composio.pick_event(items[2:], now) is None
+
+
+def test_scratch_that() -> None:
+    from pageflow import edits
+
+    assert edits.is_scratch("Scratch that.") and edits.is_scratch("delete that") and edits.is_scratch("Isko hatao")
+    assert not edits.is_scratch("Please delete that file from the folder.")
+    assert edits.apply_scratch("Meet at five, scratch that, meet at six.") == ("Meet at six.", True)
+    assert edits.apply_scratch("Remove that line please.") == ("Remove that line please.", False)
+    assert edits.apply_scratch("Hello there scratch that") == ("", True)
+    assert edits.typed_length("a\r\nb") == 3
+
+
+def test_corrected_span_finds_user_fix() -> None:
+    from pageflow.learning import learned_terms
+    from pageflow.uia import corrected_span
+
+    pasted = "We should ask the page flow team about the launch."
+    field = "Hi Neha,\n\nWe should ask the PageFlow team about the launch.\n\nThanks"
+    span = corrected_span(pasted, field)
+    assert span == "We should ask the PageFlow team about the launch."
+    assert learned_terms(pasted, span) == ["PageFlow"]
+    assert corrected_span(pasted, "Hi Neha,\n" + pasted) == pasted
+    assert corrected_span(pasted, "Something completely different in this box.") is None
+
+
+def test_meeting_tasks_parse_and_calls() -> None:
+    from pageflow import composio, meetings
+
+    raw = 'Here: [{"task": "Send the deck", "owner": "You", "due": "2026-12-18"}, {"task": "", "owner": "x"},' \
+          ' {"task": "Call printer", "owner": "", "due": "next week"}]'
+    items = meetings.parse_tasks(raw)
+    assert items == [
+        {"task": "Send the deck", "owner": "You", "due": "2026-12-18"},
+        {"task": "Call printer", "owner": "", "due": ""},
+    ]
+    assert meetings.parse_tasks("no json") == []
+    todo = composio.task_calls("todoist", [{"task": "Send the deck", "due": "2026-12-18T17:00"}], notes="From: Sync")
+    assert todo[0].tool.slug == "TODOIST_CREATE_TASK"
+    assert todo[0].arguments == {"content": "Send the deck", "description": "From: Sync", "due_string": "2026-12-18 17:00"}
+    gt = composio.task_calls("googletasks", [{"task": "Call printer", "due": "2026-12-21T11:00"}])
+    assert gt[0].tool.slug == "GOOGLETASKS_INSERT_TASK"
+    assert gt[0].arguments == {"title": "Call printer", "tasklist_id": "@default", "due": "2026-12-21"}
+    assert composio.display_name("googletasks") == "Google Tasks"
+
+
+def test_new_assistant_actions_are_listed() -> None:
+    from pageflow.actions import ACTION_HELP
+
+    assert '"briefing"' in ACTION_HELP and '"look_at_screen"' in ACTION_HELP
+
+
+def test_whats_new_trims_release_notes() -> None:
+    from pageflow import updater
+
+    notes = "## What's new\r\n\r\n**Snippets.** Save text.\r\n\r\n**Fixes:**\r\n- One\r\n\r\n## Install\r\n\r\nDownload it."
+    assert updater.whats_new(notes) == "**Snippets.** Save text.\n\n**Fixes:**\n- One"
+    assert updater.TAG_API.format(version="1.4.0").endswith("/releases/tags/v1.4.0")
+
+
+def test_commands_search_only_when_asked() -> None:
+    from pageflow.transcriber import build_gemini_assistant_payload, parse_assistant_reply
+
+    fast = build_gemini_assistant_payload(b"RIFF", "", offer_search=True)
+    assert "tools" not in fast and "single line SEARCH" in fast["systemInstruction"]["parts"][0]["text"]
+    slow = build_gemini_assistant_payload(b"RIFF", "", search=True, note="Web search is on now")
+    assert slow["tools"] == [{"google_search": {}}]
+    assert "single line SEARCH" not in slow["systemInstruction"]["parts"][0]["text"]
+    assert slow["contents"][0]["parts"][1]["text"].endswith("Web search is on now")
+    assert parse_assistant_reply("SEARCH", False).kind == "search"
+    assert parse_assistant_reply("SEARCH\nsomething", False).kind != "search"
+
+
+def test_casual_style_is_local() -> None:
+    from pageflow import appstyle
+
+    assert appstyle.LOCAL_STYLES <= set(appstyle.STYLE_RULES)
+    assert appstyle.finish("See you soon.", "casual") == "See you soon"
+
+
+def test_tour_steps_by_version() -> None:
+    from pageflow import tour
+
+    assert tour.steps_between("1.4.0", "1.5.0") == [s for s in tour.STEPS if s.version == "1.5.0"]
+    assert tour.steps_between("1.5.0", "1.5.0") == []
+    assert tour.steps_between("1.3.0", "1.4.0") == []
+    assert all(0 <= s.page <= 9 or s.page == -1 for s in tour.STEPS)
+
+
+def test_tour_targets_resolve(qtbot=None) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from pageflow import tour
+    from pageflow.config import HistoryStore
+    from pageflow.dashboard import DashboardWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig()
+    cfg.save = lambda *a, **k: None  # type: ignore[method-assign]
+    w = DashboardWindow(cfg, HistoryStore())
+    for step in tour.STEPS:
+        assert w._tour_target(step) is not None, step.target
+    w.deleteLater()
+    app.processEvents()

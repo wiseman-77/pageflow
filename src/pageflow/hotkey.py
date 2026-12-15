@@ -349,7 +349,7 @@ def foreground_window_class() -> str:
     return buf.value
 
 
-def copy_selected_text(timeout: float = 0.5) -> tuple[str, str | None]:
+def copy_selected_text(timeout: float = 0.3) -> tuple[str, str | None]:
     """Copy the selection in the active window with Ctrl+C.
 
     Returns (selected_text, previous_clipboard). selected_text is "" when
@@ -374,15 +374,20 @@ def copy_selected_text(timeout: float = 0.5) -> tuple[str, str | None]:
             controller.release(mod)
         except Exception:
             pass
-    time.sleep(0.02)
+    time.sleep(0.01)
+    seq = _clipboard_sequence()
     with controller.pressed(keyboard.Key.ctrl):
         controller.press("c")
         controller.release("c")
 
+    # Apps answer Ctrl+C within a few ms. Poll often, and read as soon as the clipboard changes;
+    # with nothing selected it never changes, so the wait is kept short.
     deadline = time.monotonic() + timeout
     selected = ""
     while time.monotonic() < deadline:
-        time.sleep(0.03)
+        time.sleep(0.01)
+        if seq is not None and _clipboard_sequence() == seq:
+            continue
         try:
             selected = pyperclip.paste()
         except Exception:
@@ -390,6 +395,15 @@ def copy_selected_text(timeout: float = 0.5) -> tuple[str, str | None]:
         if selected:
             break
     return selected, previous
+
+
+def _clipboard_sequence() -> int | None:
+    """Windows' clipboard change counter (None off Windows)."""
+    if not IS_WINDOWS:
+        return None
+    import ctypes
+
+    return int(ctypes.windll.user32.GetClipboardSequenceNumber())
 
 
 def paste_text_to_active_window(
@@ -419,8 +433,9 @@ def paste_text_to_active_window(
     if not auto_paste:
         return
 
-    # Brief delay so Windows clipboard settles and any trigger keys are released.
-    time.sleep(0.06)
+    # Wait only while trigger keys are still held, then a short settle for the clipboard.
+    wait_for_modifiers_released(0.3)
+    time.sleep(0.012)
     controller = keyboard.Controller()
     for mod in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.shift, keyboard.Key.ctrl):
         try:
@@ -428,14 +443,18 @@ def paste_text_to_active_window(
         except Exception:
             pass
 
-    time.sleep(0.02)
     with controller.pressed(keyboard.Key.ctrl):
         controller.press("v")
         controller.release("v")
 
     if restore_clipboard and previous_clipboard is not None:
-        time.sleep(0.25)
-        try:
-            pyperclip.copy(previous_clipboard)
-        except Exception:
-            pass
+        # Put the old clipboard back once the app has read the paste, without blocking the caller.
+        def restore(old: str = previous_clipboard) -> None:
+            try:
+                pyperclip.copy(old)
+            except Exception:
+                pass
+
+        timer = threading.Timer(0.3, restore)
+        timer.daemon = True
+        timer.start()
